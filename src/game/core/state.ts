@@ -1,5 +1,7 @@
+import { pointSegmentDistance } from "./motion";
 import {
   bodySegmentCount,
+  bodyWorldLength,
   CFG,
   DIFFICULTY,
   foodRadius,
@@ -43,7 +45,6 @@ const NAMES = [
   "MrWiggles",
   "Sofia",
   "Drift",
-  "not a bot",
   "Luca",
   "Quinn",
   "TheEel",
@@ -106,12 +107,13 @@ export function createGame(opts: CreateGameOptions): GameState {
 }
 
 export function addPlayerSnake(state: GameState, name: string, hue: number, skinIndex = 0): number {
-  const at = randomPointInWorld(state, 0.35);
+  const { at, angle } = findClearSpawn(state, CFG.startLength, 0.5);
   const snake = spawnSnake(state, {
     name: name || "Player",
     isPlayer: true,
     hue,
     at,
+    angle,
   });
   snake.skinIndex = skinIndex;
   if (!state.playerId) {
@@ -135,12 +137,81 @@ export function randomPointInWorld(state: GameState, maxFrac = 0.92): Vec {
   return { x: Math.cos(a) * d, y: Math.sin(a) * d };
 }
 
+/** Minimum gap (world units) between a new snake's body line and any other body. */
+export const SPAWN_CLEARANCE = 220;
+const SPAWN_TRIES = 40;
+
+/**
+ * Smallest gap between the straight spawn line (head `at`, tail `tail`) and
+ * any living snake's body (sampled points, minus that snake's radius).
+ */
+function spawnClearance(state: GameState, at: Vec, tail: Vec): number {
+  let best = Infinity;
+  for (const s of state.snakes) {
+    if (!s.alive) continue;
+    const r = snakeRadius(s.length);
+    const body = s.body;
+    for (let i = 0; i < body.length; i += 3) {
+      const p = body[i]!;
+      const d = pointSegmentDistance(p.x, p.y, at.x, at.y, tail.x, tail.y) - r;
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * Picks a spawn point + heading whose whole body line is clear of other
+ * snakes (and, for bots, away from human heads). Bots have no spawn shield,
+ * so they must never appear on top of anyone. Deterministic (seeded RNG).
+ */
+export function findClearSpawn(
+  state: GameState,
+  length: number,
+  maxFrac: number,
+  avoidHumansBy = 0,
+): { at: Vec; angle: number } {
+  const bodyLen = bodyWorldLength(length);
+  const limit = state.worldRadius * 0.9;
+  let best = { at: randomPointInWorld(state, maxFrac), angle: 0 };
+  let bestScore = -Infinity;
+  for (let tries = 0; tries < SPAWN_TRIES; tries++) {
+    const at = tries === 0 ? best.at : randomPointInWorld(state, maxFrac);
+    // Face roughly towards the centre so the tail trails outward-safe.
+    const angle = Math.atan2(-at.y, -at.x) + (rand(state) - 0.5) * 2.4;
+    const tail = { x: at.x - Math.cos(angle) * bodyLen, y: at.y - Math.sin(angle) * bodyLen };
+    if (Math.hypot(tail.x, tail.y) > limit) continue;
+    let score = spawnClearance(state, at, tail);
+    if (avoidHumansBy > 0) {
+      for (const s of state.snakes) {
+        if (!s.alive || !s.isPlayer) continue;
+        const h = s.body[0]!;
+        const d = Math.hypot(h.x - at.x, h.y - at.y);
+        if (d < avoidHumansBy) score = Math.min(score, d - avoidHumansBy);
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = { at, angle };
+    }
+    if (score >= SPAWN_CLEARANCE) break;
+  }
+  return best;
+}
+
 export function spawnSnake(
   state: GameState,
-  o: { name: string; isPlayer: boolean; hue: number; at: Vec; length?: number },
+  o: {
+    name: string;
+    isPlayer: boolean;
+    hue: number;
+    at: Vec;
+    length?: number;
+    angle?: number;
+  },
 ): Snake {
   const length = o.length ?? CFG.startLength;
-  const angle = rand(state) * Math.PI * 2;
+  const angle = o.angle ?? rand(state) * Math.PI * 2;
   const sp = segmentSpacing(snakeRadius(length));
   const body: Vec[] = [];
   for (let i = 0; i < bodySegmentCount(length); i++) {
@@ -161,20 +232,18 @@ export function spawnSnake(
     boostAcc: 0,
     kills: 0,
     ai: o.isPlayer ? null : { targetAngle: angle, boost: false },
-    spawnTick: state.tick,
+    // Only humans get the short spawn shield (time to get your bearings after
+    // joining). Bots have none, like Slither, so they never ghost through
+    // other snakes; findClearSpawn keeps them from spawning inside anyone.
+    spawnTick: o.isPlayer ? state.tick : undefined,
   };
   state.snakes.push(snake);
   return snake;
 }
 
 export function spawnBot(state: GameState): Snake {
-  const player = state.snakes.find((s) => s.isPlayer);
-  let at = randomPointInWorld(state, 0.8);
-  for (let tries = 0; tries < 10 && player; tries++) {
-    const h = player.body[0]!;
-    if (Math.hypot(at.x - h.x, at.y - h.y) > 700) break;
-    at = randomPointInWorld(state, 0.8);
-  }
+  const length = CFG.startLength + Math.floor(rand(state) * 60);
+  const { at, angle } = findClearSpawn(state, length, 0.8, 700);
   const used = new Set(state.snakes.map((s) => s.name));
   let name = randPick(state, NAMES);
   for (let tries = 0; tries < 6 && used.has(name); tries++) name = randPick(state, NAMES);
@@ -184,7 +253,8 @@ export function spawnBot(state: GameState): Snake {
     isPlayer: false,
     hue: Math.floor(rand(state) * 360),
     at,
-    length: CFG.startLength + Math.floor(rand(state) * 60),
+    angle,
+    length,
   });
 }
 

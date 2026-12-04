@@ -10,7 +10,8 @@ import {
   snakeRadius,
 } from "./config";
 import { createGrid, gridInsert } from "./grid";
-import { createGame, spawnSnake } from "./state";
+import { isShielded } from "./motion";
+import { createGame, spawnBot, spawnSnake } from "./state";
 import type { GameState, Snake } from "./types";
 import { update } from "./update";
 
@@ -250,4 +251,56 @@ describe("bots and bodies", () => {
     thinkBots(state, gridsFor(state));
     expect(Math.abs(bot.ai!.targetAngle)).toBeGreaterThan(0.5);
   });
+});
+
+describe("bots never pass through each other", () => {
+  it("bots have no spawn shield; only humans do", () => {
+    const s = createGame({ difficulty: "hard", seed: 4 });
+    for (const sn of s.snakes) {
+      expect(isShielded(sn, s.tick)).toBe(sn.isPlayer);
+    }
+  });
+
+  it("spawns bots in clear space, away from other bodies", () => {
+    const s = createGame({ difficulty: "hard", seed: 8, noPlayer: true });
+    for (let t = 0; t < 600; t++) update(s, {}, DT);
+    for (let k = 0; k < 10; k++) {
+      const bot = spawnBot(s);
+      let minGap = Infinity;
+      for (const other of s.snakes) {
+        if (other === bot || !other.alive) continue;
+        const r = snakeRadius(other.length) + snakeRadius(bot.length);
+        for (const p of bot.body)
+          for (const q of other.body)
+            minGap = Math.min(minGap, Math.hypot(p.x - q.x, p.y - q.y) - r);
+      }
+      expect(minGap).toBeGreaterThan(0);
+    }
+  });
+
+  it("in a busy hard arena no head ever sits inside another body without a death", () => {
+    const s = createGame({ difficulty: "hard", seed: 2, noPlayer: true });
+    let overlaps = 0;
+    for (let t = 0; t < 60 * 30; t++) {
+      update(s, {}, DT);
+      for (const a of s.snakes) {
+        if (!a.alive) continue;
+        const h = a.body[0]!;
+        const hr = headHitRadius(snakeRadius(a.length));
+        for (const b of s.snakes) {
+          if (b === a || !b.alive) continue;
+          const r = snakeRadius(b.length);
+          for (let i = 1; i < b.body.length; i++) {
+            const p = b.body[i]!;
+            const rr = hr + bodyHitRadius(r, i, b.body.length);
+            if ((p.x - h.x) ** 2 + (p.y - h.y) ** 2 < rr * rr * 0.8) {
+              overlaps++;
+              break;
+            }
+          }
+        }
+      }
+    }
+    expect(overlaps).toBe(0);
+  }, 30_000);
 });
