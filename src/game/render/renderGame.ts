@@ -596,8 +596,8 @@ function updateMinimapCache(state: GameState, cam: Camera, view: View) {
 
 export function clearRenderCaches() {
   clearDrawSnakeCaches();
-  for (const canvas of orbSpriteCache.values()) canvas.width = canvas.height = 1;
-  orbSpriteCache.clear();
+  for (const canvas of orbSpriteCache) if (canvas) canvas.width = canvas.height = 1;
+  orbSpriteCache.length = 0;
   botSkinCache.clear();
   arenaGradientCache = new WeakMap();
   vignetteCache = new WeakMap();
@@ -792,32 +792,45 @@ function drawDeathOrbIndicators(
 }
 
 // Pre-rendered orb glow sprites, one per quantized hue, so we blit instead of
-// drawing radial gradients for every orb every frame.
-const orbSpriteCache = new Map<number, HTMLCanvasElement>();
-function orbSprite(hue: number): HTMLCanvasElement {
-  const key = (((Math.round(hue / 12) * 12) % 360) + 360) % 360;
-  let c = orbSpriteCache.get(key);
+// drawing radial gradients for every orb every frame. Hues are quantized to
+// ORB_SPRITE_HUES steps and ALL of them stay cached (30 x 64x64 = ~0.5 MB): the
+// old 24-entry cache was smaller than the 30 hues in play, so every frame
+// evicted and rebuilt sprites (new canvas + gradient) - a big hidden cost.
+export const ORB_SPRITE_HUES = 30;
+const ORB_HUE_STEP = 360 / ORB_SPRITE_HUES;
+const orbSpriteCache: (HTMLCanvasElement | undefined)[] = [];
+let orbSpritesBuilt = 0;
+
+export function orbSpriteKey(hue: number): number {
+  const k = Math.round(hue / ORB_HUE_STEP) % ORB_SPRITE_HUES;
+  return k < 0 ? k + ORB_SPRITE_HUES : k;
+}
+
+/** How many sprites have been created so far (tests: must never exceed ORB_SPRITE_HUES). */
+export function orbSpriteBuildCount(): number {
+  return orbSpritesBuilt;
+}
+
+export function orbSprite(hue: number): HTMLCanvasElement {
+  const k = orbSpriteKey(hue);
+  let c = orbSpriteCache[k];
   if (!c) {
+    const h = k * ORB_HUE_STEP;
     c = document.createElement("canvas");
     c.width = c.height = 64;
-    const g = c.getContext("2d")!;
-    const grad = g.createRadialGradient(32, 32, 1, 32, 32, 32);
-    grad.addColorStop(0, `hsla(${key} 100% 92% / 1)`);
-    grad.addColorStop(0.18, `hsl(${key} 100% 72%)`);
-    grad.addColorStop(0.3, `hsl(${key} 100% 62%)`);
-    grad.addColorStop(0.46, `hsla(${key} 100% 60% / 0.34)`);
-    grad.addColorStop(1, `hsla(${key} 100% 60% / 0)`);
-    g.fillStyle = grad;
-    g.fillRect(0, 0, 64, 64);
-    if (orbSpriteCache.size >= 24) {
-      const oldest = orbSpriteCache.keys().next().value;
-      if (oldest !== undefined) {
-        const old = orbSpriteCache.get(oldest);
-        if (old) old.width = old.height = 1;
-        orbSpriteCache.delete(oldest);
-      }
+    const g = c.getContext("2d");
+    if (g) {
+      const grad = g.createRadialGradient(32, 32, 1, 32, 32, 32);
+      grad.addColorStop(0, `hsla(${h} 100% 92% / 1)`);
+      grad.addColorStop(0.18, `hsl(${h} 100% 72%)`);
+      grad.addColorStop(0.3, `hsl(${h} 100% 62%)`);
+      grad.addColorStop(0.46, `hsla(${h} 100% 60% / 0.34)`);
+      grad.addColorStop(1, `hsla(${h} 100% 60% / 0)`);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 64, 64);
     }
-    orbSpriteCache.set(key, c);
+    orbSpriteCache[k] = c;
+    orbSpritesBuilt++;
   }
   return c;
 }

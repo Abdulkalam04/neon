@@ -68,3 +68,18 @@ describe("arena background and snake wave", () => {
     expect(pts.every((p) => p.y === 0)).toBe(true);
   });
 });
+
+describe("food sprite cache", () => {
+  it("builds each colour once and never rebuilds while playing", async () => {
+    const { orbSprite, orbSpriteBuildCount, orbSpriteKey, ORB_SPRITE_HUES } =
+      await import("./renderGame");
+    const keys = new Set<number>();
+    for (let h = -360; h < 720; h += 0.7) keys.add(orbSpriteKey(h));
+    expect(keys.size).toBe(ORB_SPRITE_HUES);
+    // Simulate many frames drawing food of every hue.
+    for (let frame = 0; frame < 20; frame++) for (let h = 0; h < 360; h += 3) orbSprite(h);
+    // The old 24-slot cache rebuilt sprites every frame (thousands of builds here).
+    expect(orbSpriteBuildCount()).toBeLessThanOrEqual(ORB_SPRITE_HUES);
+    expect(orbSprite(17)).toBe(orbSprite(17));
+  });
+});
