@@ -2,10 +2,8 @@ import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { DEFAULT_SKIN, type SnakeSkin } from "@/game/render/drawSnake";
 import { gameStorage } from "@/lib/platform";
-import type { QualityChoice } from "@/lib/qualityProfile";
 
 export type { SnakeSkin };
-export type GraphicsQuality = QualityChoice;
 
 interface GameState {
   nickname: string;
@@ -16,8 +14,8 @@ interface GameState {
   muted: boolean;
   volume: number;
   showFps: boolean;
-  quality: GraphicsQuality;
-  batterySaver: boolean;
+  /** Opt-in only: thins decorative particles/shadows. Never chosen automatically. */
+  performanceMode: boolean;
   tutorialSeen: boolean;
   reduceMotion: boolean;
   controlScale: number;
@@ -39,8 +37,7 @@ interface GameState {
   setMuted: (m: boolean) => void;
   setVolume: (v: number) => void;
   setShowFps: (s: boolean) => void;
-  setQuality: (q: GraphicsQuality) => void;
-  setBatterySaver: (enabled: boolean) => void;
+  setPerformanceMode: (enabled: boolean) => void;
   setTutorialSeen: (s: boolean) => void;
   setReduceMotion: (enabled: boolean) => void;
   setControlScale: (scale: number) => void;
@@ -75,8 +72,7 @@ export const useGameStore = create<GameState>()(
       muted: false,
       volume: 0.8,
       showFps: false,
-      quality: "auto",
-      batterySaver: false,
+      performanceMode: false,
       tutorialSeen: false,
       reduceMotion: false,
       controlScale: 1,
@@ -102,8 +98,7 @@ export const useGameStore = create<GameState>()(
       setMuted: (muted) => set({ muted }),
       setVolume: (volume) => set({ volume: Math.max(0, Math.min(1, volume)) }),
       setShowFps: (showFps) => set({ showFps }),
-      setQuality: (quality) => set({ quality }),
-      setBatterySaver: (batterySaver) => set({ batterySaver }),
+      setPerformanceMode: (performanceMode) => set({ performanceMode }),
       setTutorialSeen: (tutorialSeen) => set({ tutorialSeen }),
       setReduceMotion: (reduceMotion) => set({ reduceMotion }),
       setControlScale: (controlScale) => {
@@ -121,13 +116,22 @@ export const useGameStore = create<GameState>()(
     }),
     {
       name: "neon-serpent",
-      version: 3,
+      version: 4,
       storage: createJSONStorage(() => gameStorage),
       skipHydration: true,
       // Old saved skins may lack newer fields (hat/back/wings...): fill them from defaults.
       merge: (persisted, current) => {
-        const p = { ...((persisted ?? {}) as Partial<GameState> & { lockLandscape?: boolean }) };
+        const p = {
+          ...((persisted ?? {}) as Partial<GameState> & {
+            lockLandscape?: boolean;
+            quality?: unknown;
+            batterySaver?: unknown;
+          }),
+        };
+        // Old device-tier settings are dropped: every device now uses the same look.
         delete p.lockLandscape;
+        delete p.quality;
+        delete p.batterySaver;
         const skin = noAccessories({ ...DEFAULT_SKIN, ...(p.skin ?? {}) });
         skin.eyes = { ...DEFAULT_SKIN.eyes, ...(p.skin?.eyes ?? {}) };
         return {
@@ -141,14 +145,7 @@ export const useGameStore = create<GameState>()(
             typeof p.musicVolume === "number" ? Math.max(0, Math.min(1, p.musicVolume)) : 0.8,
           favorites: Array.isArray(p.favorites) ? p.favorites : [],
           basePresetId: typeof p.basePresetId === "string" ? p.basePresetId : "neon",
-          quality:
-            p.quality === "high" ||
-            p.quality === "medium" ||
-            p.quality === "low" ||
-            p.quality === "auto"
-              ? p.quality
-              : "auto",
-          batterySaver: typeof p.batterySaver === "boolean" ? p.batterySaver : false,
+          performanceMode: typeof p.performanceMode === "boolean" ? p.performanceMode : false,
           reduceMotion: typeof p.reduceMotion === "boolean" ? p.reduceMotion : false,
           controlScale:
             typeof p.controlScale === "number" ? Math.max(0.8, Math.min(1.3, p.controlScale)) : 1,
@@ -169,8 +166,10 @@ export const useGameStore = create<GameState>()(
         };
       },
       migrate: (persisted) => {
-        const p = (persisted ?? {}) as Partial<GameState>;
-        return { ...p, quality: p.quality ?? "auto", batterySaver: p.batterySaver ?? false };
+        const p = { ...((persisted ?? {}) as Record<string, unknown>) };
+        delete p["quality"];
+        delete p["batterySaver"];
+        return { ...p, performanceMode: false } as Partial<GameState>;
       },
     },
   ),

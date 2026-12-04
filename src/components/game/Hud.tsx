@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
-import type { GraphicsQuality, JoystickSize } from "@/lib/store";
-import type { AutoTier } from "@/lib/qualityProfile";
+import type { JoystickSize } from "@/lib/store";
 
 export interface HudData {
   rows: { id: number; name: string; score: number; me: boolean }[];
@@ -122,8 +121,7 @@ export function PauseMenu(props: {
   volume: number;
   vibrationEnabled: boolean;
   showFps: boolean;
-  quality: GraphicsQuality;
-  autoTier: AutoTier;
+  performanceMode: boolean;
   controlScale: number;
   joystickSize?: JoystickSize;
   joystickOpacity?: number;
@@ -137,7 +135,7 @@ export function PauseMenu(props: {
   onVolume: (v: number) => void;
   onVibrationEnabled: (enabled: boolean) => void;
   onShowFps: (s: boolean) => void;
-  onQuality: (q: GraphicsQuality) => void;
+  onPerformanceMode: (enabled: boolean) => void;
   onControlScale: (scale: number) => void;
   onJoystickSize?: (size: JoystickSize) => void;
   onJoystickOpacity?: (opacity: number) => void;
@@ -192,13 +190,16 @@ export function PauseMenu(props: {
             </button>
           ))}
         <div className="flex w-full flex-col gap-4">
-          <Setting label="Graphics">
+          <Setting label="Performance mode">
             <Seg
-              options={["Auto", "High", "Medium", "Low"]}
-              value={props.quality[0]!.toUpperCase() + props.quality.slice(1)}
-              onPick={(value) => props.onQuality(value.toLowerCase() as GraphicsQuality)}
+              options={["On", "Off"]}
+              value={props.performanceMode ? "On" : "Off"}
+              onPick={(value) => props.onPerformanceMode(value === "On")}
             />
           </Setting>
+          <p className="-mt-3 text-right text-xs text-muted-foreground">
+            Fewer particles &amp; shadows. Food, snakes and resolution stay the same.
+          </p>
           <Setting label="Reduce motion">
             <Seg
               options={["On", "Off"]}
@@ -259,11 +260,6 @@ export function PauseMenu(props: {
               onPick={(value) => props.onShowFps(value === "On")}
             />
           </Setting>
-          {props.quality === "auto" && (
-            <p className="-mt-3 text-right text-xs text-muted-foreground">
-              Adaptive · Tier {props.autoTier} (0 low — 3 high)
-            </p>
-          )}
           <Setting label="Sound">
             <Seg
               options={["On", "Off"]}

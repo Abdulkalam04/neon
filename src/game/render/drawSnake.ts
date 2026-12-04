@@ -81,6 +81,8 @@ export interface DrawSnakeOptions {
   lookAt?: Point | null;
   boosting?: boolean;
   glow?: boolean;
+  /** Boost particle effects (Performance mode turns these off; the boost aura stays). */
+  particles?: boolean;
 }
 
 /** Color of segment i (0 = head) for the given skin. */
@@ -249,7 +251,8 @@ export function drawSnake(
   ctx.save();
 
   // Effects wrap the whole body: an aura behind it, particles in front of it.
-  if (options.boosting && glowEnabled) drawBoostBack(ctx, skin.boost, points, r, t);
+  const particles = options.particles !== false;
+  if (options.boosting && glowEnabled) drawBoostBack(ctx, skin.boost, points, r, t, particles);
 
   const sprite = n >= 2 ? getSprite(skin.sprite) : null;
   if (sprite) {
@@ -336,7 +339,7 @@ export function drawSnake(
       if (skin.shading === "bead") drawBead(ctx, p, taper);
     }
   }
-  if (options.boosting && glowEnabled) drawBoostFront(ctx, skin.boost, points, r, t);
+  if (options.boosting && glowEnabled && particles) drawBoostFront(ctx, skin.boost, points, r, t);
   if (skin.sparkle && glowEnabled) drawSparkles(ctx, skin, points, r, t);
   if (sprite) drawSpriteHead(ctx, sprite.head, points, r);
   else drawEyes(ctx, skin, points, r, options.lookAt ?? null, options.boosting, t);
@@ -637,6 +640,7 @@ function drawBoostBack(
   points: Point[],
   r: number,
   t: number,
+  particles = true,
 ) {
   const n = points.length;
   if (n < 2) return;
@@ -661,6 +665,7 @@ function drawBoostBack(
     drawAura(ctx, points, r * 1.15, FX_COLOR[fx], 0.2 * pulse);
   }
   ctx.restore();
+  if (!particles) return;
 
   // Trail streaming off the tail.
   const tail = points[n - 1]!,

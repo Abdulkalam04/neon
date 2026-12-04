@@ -7,7 +7,8 @@ import {
   DEFAULT_SKIN,
   clearDrawSnakeCaches,
 } from "./drawSnake";
-import { QUALITY_PRESETS, type QualityProfile } from "@/lib/qualityProfile";
+import { VISUAL_PROFILE, type VisualProfile } from "@/lib/qualityProfile";
+import { baseZoomFor, growthZoomFactor } from "@/game/client/viewport";
 
 // Reusable scratch buffer for downsampled body points — avoids a new array allocation
 // every frame per visible snake. Cleared and refilled in renderGame().
@@ -16,10 +17,6 @@ const orderedSnakes: Snake[] = [];
 const visibleNormalOrbs: Orb[] = [];
 const visibleDeathOrbs: Orb[] = [];
 const snakeDrawOptions: DrawSnakeOptions = {};
-const snakeVariants = new WeakMap<
-  SnakeSkin,
-  { low: SnakeSkin; medium: SnakeSkin; simplified: SnakeSkin }
->();
 
 export interface Camera {
   x: number;
@@ -37,20 +34,40 @@ export function createCamera(): Camera {
   return { x: 0, y: 0, zoom: 1, baseZoom: 1 };
 }
 
-/** Follows the player's head and zooms out as it grows. */
+/**
+ * Follows the player's head and zooms out as it grows. `dt` is real elapsed
+ * seconds, so the camera eases at the same speed at 30, 60 or 144 fps. The base
+ * zoom comes from a fixed world-unit reference (see viewport.ts), so every
+ * screen size sees the same amount of arena.
+ */
 export function updateCamera(cam: Camera, state: GameState, view: View, dt: number) {
+  const base = baseZoomFor(view.w, view.h);
+  const rescale = cam.baseZoom > 0 && base !== cam.baseZoom ? base / cam.baseZoom : 1;
+  cam.baseZoom = base;
+  // A resize / rotation keeps the same world framing instead of easing from the old zoom.
+  if (rescale !== 1) cam.zoom *= rescale;
   const p = findPlayerSnake(state);
-  if (p) {
-    const h = p.body[0]!;
-    const k = 1 - Math.exp(-dt * 10);
-    cam.x += (h.x - cam.x) * k;
-    cam.y += (h.y - cam.y) * k;
-    const base = Math.max(0.78, Math.min(1.12, Math.min(view.w, view.h) / 680));
-    cam.baseZoom = base;
-    // Zoom out as the snake gets thicker so a big snake still sees enough of the arena.
-    const size = Math.max(0.5, Math.pow(snakeRadius(CFG.startLength) / snakeRadius(p.length), 0.3));
-    cam.zoom += (base * size - cam.zoom) * (1 - Math.exp(-dt * 2));
+  if (!p || !p.alive) return;
+  const h = p.body[0]!;
+  const k = 1 - Math.exp(-Math.max(0, dt) * 12);
+  cam.x += (h.x - cam.x) * k;
+  cam.y += (h.y - cam.y) * k;
+  const target = base * growthZoomFactor(p.length);
+  cam.zoom += (target - cam.zoom) * (1 - Math.exp(-Math.max(0, dt) * 2));
+}
+
+/** Puts the camera on the player instantly (spawn, respawn, first frame). */
+export function snapCamera(cam: Camera, state: GameState, view: View) {
+  const base = baseZoomFor(view.w, view.h);
+  cam.baseZoom = base;
+  const p = findPlayerSnake(state);
+  if (!p) {
+    cam.zoom = base;
+    return;
   }
+  cam.x = p.body[0]!.x;
+  cam.y = p.body[0]!.y;
+  cam.zoom = base * growthZoomFactor(p.length);
 }
 
 /** Compensates for camera zoom while keeping the starting-size rendering unchanged. */
@@ -103,8 +120,8 @@ export interface RenderOptions {
   time: number;
   playerSkin: SnakeSkin;
   mouseWorld: Vec | null;
-  quality?: "high" | "medium" | "low";
-  profile?: QualityProfile;
+  /** Decorative-effects profile (Performance mode). Never changes food, snakes or resolution. */
+  profile?: Readonly<VisualProfile>;
   /** 0..1 screen shake strength. */
   shake?: number;
   floaters?: Floater[];
@@ -126,7 +143,7 @@ export function renderGame(
 ) {
   const { w, h } = view;
   const R = state.worldRadius;
-  const profile = opts.profile ?? QUALITY_PRESETS[opts.quality ?? "high"];
+  const profile = opts.profile ?? VISUAL_PROFILE;
   ctx.fillStyle = "#03040a";
   ctx.fillRect(0, 0, w, h);
 
@@ -166,7 +183,7 @@ export function renderGame(
     ctx.lineTo(right, y);
   }
   ctx.stroke();
-  if (profile.nebula) {
+  {
     ctx.fillStyle = "rgba(255,255,255,0.16)";
     for (let x = Math.floor(left / 120) * 120; x < right; x += 120)
       for (let y = Math.floor(top / 120) * 120; y < bottom; y += 120) {
@@ -175,10 +192,10 @@ export function renderGame(
         ctx.fill();
       }
   }
-  if (profile.ambientDust) {
+  {
     ctx.fillStyle = "rgba(130,210,255,0.2)";
-    const parallax = profile.parallax ? 0.18 : 0;
-    for (let i = 0; i < Math.min(24, profile.maxParticles); i++) {
+    const parallax = 0.18;
+    for (let i = 0; i < profile.ambientParticles; i++) {
       const x = cam.x * parallax + cam.x + (((i * 127) % view.w) - view.w / 2) / cam.zoom;
       const y = cam.y * parallax + cam.y + (((i * 83) % view.h) - view.h / 2) / cam.zoom;
       ctx.beginPath();
@@ -208,7 +225,7 @@ export function renderGame(
   ctx.save();
   ctx.globalCompositeOperation = "lighter";
   const t = opts.time;
-  const low = !profile.glow;
+  const low = false;
   const orbScale = orbScreenScale(cam.zoom, cam.baseZoom);
   visibleNormalOrbs.length = 0;
   visibleDeathOrbs.length = 0;
@@ -224,21 +241,13 @@ export function renderGame(
       ) {
         visibleDeathOrbs.push(o);
       }
-    } else if (
-      visibleNormalOrbs.length < profile.maxParticles &&
-      o.x >= left - 20 &&
-      o.x <= right + 20 &&
-      o.y >= top - 20 &&
-      o.y <= bottom + 20
-    ) {
+    } else if (o.x >= left - 20 && o.x <= right + 20 && o.y >= top - 20 && o.y <= bottom + 20) {
       visibleNormalOrbs.push(o);
     }
   }
-  // Death drops must not eat the ordinary-food budget, or food vanishes after every kill.
-  const normalBudget = profile.maxParticles;
-  for (let i = 0; i < Math.min(normalBudget, visibleNormalOrbs.length); i++) {
+  for (let i = 0; i < visibleNormalOrbs.length; i++) {
     const o = visibleNormalOrbs[i]!;
-    const pulse = profile.foodTwinkle ? 0.85 + 0.15 * Math.sin(t / 300 + o.id) : 1;
+    const pulse = 0.85 + 0.15 * Math.sin(t / 300 + o.id);
     if (low) {
       ctx.fillStyle = `hsl(${o.hue} 100% 66%)`;
       ctx.beginPath();
@@ -279,45 +288,15 @@ export function renderGame(
       continue;
     // Reuse the module-level ptsBuffer instead of allocating a new Vec[] each frame.
     ptsBuffer.length = 0;
-    const pointStep = Math.max(2, Math.round(2 / profile.trailLength));
-    for (let i = 0; i < s.body.length; i += pointStep) ptsBuffer.push(s.body[i]!);
+    for (let i = 0; i < s.body.length; i += 2) ptsBuffer.push(s.body[i]!);
     const sk = s.isPlayer ? opts.playerSkin : botSkin(s);
-    let variants = snakeVariants.get(sk);
-    if (!variants) {
-      variants = {
-        low: {
-          ...sk,
-          pattern: "solid",
-          eyes: { ...sk.eyes, shape: "round" },
-          glow: 0,
-          sparkle: false,
-          shading: "flat",
-        },
-        medium: { ...sk, glow: sk.glow * 0.5 },
-        simplified: {
-          ...sk,
-          pattern: "solid",
-          eyes: { ...sk.eyes, shape: "round" },
-          sparkle: false,
-          shading: "flat",
-        },
-      };
-      snakeVariants.set(sk, variants);
-    }
-    const fullSnakeDetail = profile.snakeScales && profile.snakeShine && profile.eyeDetail;
-    const renderSkin = low
-      ? variants.low
-      : !fullSnakeDetail
-        ? variants.simplified
-        : profile.shadows
-          ? sk
-          : variants.medium;
     snakeDrawOptions.radius = r;
     snakeDrawOptions.time = t;
     snakeDrawOptions.lookAt = s.isPlayer ? opts.mouseWorld : null;
     snakeDrawOptions.boosting = s.boosting;
-    snakeDrawOptions.glow = profile.glow;
-    drawSnake(ctx, renderSkin, ptsBuffer, snakeDrawOptions);
+    snakeDrawOptions.glow = true;
+    snakeDrawOptions.particles = profile.boostParticles;
+    drawSnake(ctx, sk, ptsBuffer, snakeDrawOptions);
   }
 
   // Keep the full death drop visible even where it overlaps a living snake.
@@ -353,7 +332,7 @@ export function renderGame(
     const hd = s.body[0]!;
     if (hd.x < left || hd.x > right || hd.y < top || hd.y > bottom) continue;
     const label = s.name;
-    if (profile.nameTagDetail) {
+    {
       const width = ctx.measureText(label).width + 12 / Math.max(cam.zoom, 0.6);
       ctx.fillStyle = "rgba(3,6,16,0.72)";
       ctx.fillRect(
@@ -379,21 +358,19 @@ export function renderGame(
       if (f.x < left - 60 || f.x > right + 60 || f.y < top - 60 || f.y > bottom + 60) continue;
       ctx.globalAlpha = 1 - age;
       ctx.fillStyle = "#9dff3a";
-      if (profile.glow) {
-        ctx.drawImage(orbSprite(110), f.x - 12, f.y - age * 40 - 12, 24, 24);
-      }
+      ctx.drawImage(orbSprite(110), f.x - 12, f.y - age * 40 - 12, 24, 24);
       ctx.fillText(f.text, f.x, f.y - age * 40);
     }
     ctx.globalAlpha = 1;
   }
   ctx.restore();
 
-  if (profile.glow && opts.quality !== "low" && cam.zoom < cam.baseZoom * 0.8) {
+  if (cam.zoom < cam.baseZoom * 0.8) {
     drawDeathOrbIndicators(ctx, state, cam, view);
   }
 
   const player = findPlayerSnake(state);
-  if (profile.vignette && player?.alive) {
+  if (player?.alive) {
     const distance = R - Math.hypot(player.body[0]!.x, player.body[0]!.y);
     if (distance < 250) {
       const dangerAlpha = Math.min(0.24, (250 - distance) / 850);
@@ -408,13 +385,18 @@ export function renderGame(
     }
   }
 
-  if (opts.time - minimapCache.updatedAt >= profile.minimapIntervalMs) {
+  if (
+    opts.time - minimapCache.updatedAt >= MINIMAP_INTERVAL_MS ||
+    opts.time < minimapCache.updatedAt
+  ) {
     updateMinimapCache(state, cam, view);
     minimapCache.updatedAt = opts.time;
   }
   if (minimapCache.canvas) ctx.drawImage(minimapCache.canvas, 0, 0, w, h);
   else drawMinimap(ctx, state, cam, view);
 }
+
+const MINIMAP_INTERVAL_MS = 50;
 
 interface ArenaGradients {
   radius: number;

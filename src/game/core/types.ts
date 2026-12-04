@@ -30,6 +30,8 @@ export interface Snake {
   boostAcc: number;
   kills: number;
   ai: BotBrain | null;
+  /** Tick the snake spawned at (drives the spawn-in shield). */
+  spawnTick?: number | undefined;
 }
 
 export interface Orb {
