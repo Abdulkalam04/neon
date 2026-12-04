@@ -1,6 +1,14 @@
 import http from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import type { ClientMessage, ServerMessage } from "../../shared/protocol";
+import {
+  isValidRoomCode,
+  parseClientMessage,
+  ROOM_ERROR_TEXT,
+  type ClientMessage,
+  type RoomErrorCode,
+  type ServerMessage,
+} from "../../shared/protocol";
+import type { Room } from "./room";
 import { RoomManager } from "./roomManager";
 import { sanitizeName, validateSkin } from "./validation";
 
@@ -35,7 +43,9 @@ export function createServer(opts?: {
   maxMessagesPerSecond?: number | undefined;
   maxConnectionsPerIp?: number | undefined;
   heartbeatIntervalMs?: number | undefined;
-  region?: string | undefined;
+  emptyRoomTimeoutMs?: number | undefined;
+  /** Development: also accept browser origins on localhost / private LAN addresses. */
+  devOrigins?: boolean | undefined;
 }): Promise<ServerInstance> {
   const port = opts?.port !== undefined ? opts.port : parseInt(process.env["PORT"] || "3000", 10);
   const allowedOrigins = (opts?.allowedOrigins ?? process.env["ALLOWED_ORIGINS"] ?? "")
@@ -46,19 +56,22 @@ export function createServer(opts?: {
   const maxMessagesPerSecond = opts?.maxMessagesPerSecond ?? MAX_MESSAGES_PER_SECOND;
   const maxConnectionsPerIp = opts?.maxConnectionsPerIp ?? MAX_CONNECTIONS_PER_IP;
   const heartbeatIntervalMs = opts?.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
-  const region = opts?.region ?? process.env["RENDER_REGION"] ?? "singapore";
   const connectionsByIp = new Map<string, number>();
+
+  const devOrigins = opts?.devOrigins ?? false;
 
   function isOriginAllowed(origin: string | undefined): boolean {
     if (!origin) return allowNoOrigin;
     try {
-      return allowedOrigins.includes(new URL(origin).origin.toLowerCase());
+      const url = new URL(origin);
+      if (allowedOrigins.includes(url.origin.toLowerCase())) return true;
+      return devOrigins && isPrivateNetworkHost(url.hostname);
     } catch {
       return false;
     }
   }
 
-  const roomManager = new RoomManager();
+  const roomManager = new RoomManager(opts?.emptyRoomTimeoutMs);
   const serverName = "Neon Serpent Multiplayer";
   const serverVersion = process.env["npm_package_version"] ?? "1.0.0";
 
@@ -83,7 +96,6 @@ export function createServer(opts?: {
           version: serverVersion,
           players: roomManager.getTotalPlayers(),
           rooms: roomManager.getRoomCount(),
-          region,
         }),
       );
       return;
@@ -191,34 +203,53 @@ export function createServer(opts?: {
       if (typeof data !== "string" && !Buffer.isBuffer(data)) return;
       const str = typeof data === "string" ? data : data.toString("utf-8");
 
-      let msg: ClientMessage;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(str);
+        parsed = JSON.parse(str);
       } catch {
         return;
       }
+      const msg: ClientMessage | null = parseClientMessage(parsed);
+      if (!msg) return;
 
-      if (!msg || typeof msg !== "object" || typeof msg.t !== "string") return;
+      const sendError = (code: RoomErrorCode) => {
+        const err: ServerMessage = { t: "error", code, message: ROOM_ERROR_TEXT[code] };
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(err));
+      };
+      const enterRoom = (room: Room, rawName: string, rawSkin: unknown) => {
+        const snakeId = room.addClient(ws, sanitizeName(rawName), validateSkin(rawSkin));
+        ext.roomId = room.id;
+        ext.snakeId = snakeId;
+      };
 
       switch (msg.t) {
-        case "join": {
+        case "create": {
           detachRoom();
-
-          const name = sanitizeName(msg.name);
-          const skin = validateSkin(msg.skin);
-          const room = msg.room
-            ? roomManager.getOrCreatePrivateRoom(msg.room)
-            : roomManager.getOrCreatePublicRoom(msg.region);
-
-          if (!room.hasSpace()) {
-            const err: ServerMessage = { t: "error", message: "Room is full" };
-            ws.send(JSON.stringify(err));
+          const room = roomManager.createRoom(msg.difficulty);
+          if (!room) {
+            sendError("SERVER_FULL");
             return;
           }
+          enterRoom(room, msg.name, msg.skin);
+          break;
+        }
 
-          const snakeId = room.addClient(ws, name, skin);
-          ext.roomId = room.id;
-          ext.snakeId = snakeId;
+        case "join": {
+          detachRoom();
+          if (!isValidRoomCode(msg.room)) {
+            sendError("INVALID_CODE");
+            return;
+          }
+          const room = roomManager.getRoom(msg.room);
+          if (!room) {
+            sendError("ROOM_NOT_FOUND");
+            return;
+          }
+          if (!room.hasSpace()) {
+            sendError("ROOM_FULL");
+            return;
+          }
+          enterRoom(room, msg.name, msg.skin);
           break;
         }
 
@@ -230,7 +261,7 @@ export function createServer(opts?: {
         }
 
         case "ping": {
-          if (typeof msg.ts === "number" && ws.readyState === WebSocket.OPEN) {
+          if (ws.readyState === WebSocket.OPEN) {
             const pong: ServerMessage = { t: "pong", ts: msg.ts };
             ws.send(JSON.stringify(pong));
           }
@@ -272,4 +303,15 @@ export function createServer(opts?: {
 
     server.once("error", reject);
   });
+}
+
+/** localhost, loopback and RFC 1918 LAN addresses (used only with --dev). */
+export function isPrivateNetworkHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host === "::1" || host.endsWith(".local")) return true;
+  const parts = host.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255))
+    return false;
+  const [a, b] = parts as [number, number, number, number];
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }

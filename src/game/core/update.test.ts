@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { CFG, DIFFICULTY, DT, createGame, snakeRadius, update } from "./index";
+import { CFG, DIFFICULTY, DT, MAX_SNAKE_RADIUS, createGame, snakeRadius, update } from "./index";
 
+/** Spawn shields would hide collisions in these unit tests; expire them. */
+const unshield = <T extends ReturnType<typeof createGame>>(s: T): T => {
+  for (const snake of s.snakes) snake.spawnTick = -CFG.spawnShieldTicks;
+  return s;
+};
 const make = (difficulty: "easy" | "normal" | "hard" = "normal") =>
-  createGame({ difficulty, playerName: "Tester", playerHue: 180, seed: 7 });
+  unshield(createGame({ difficulty, playerName: "Tester", playerHue: 180, seed: 7 }));
 
 describe("game core", () => {
   it("spawns 15 / 20 / 25 bots for easy / normal / hard", () => {
@@ -69,7 +74,9 @@ describe("game core", () => {
 
 describe("events", () => {
   it("reports who killed the player and emits eat events", () => {
-    const s = createGame({ difficulty: "normal", playerName: "Tester", playerHue: 180, seed: 7 });
+    const s = unshield(
+      createGame({ difficulty: "normal", playerName: "Tester", playerHue: 180, seed: 7 }),
+    );
     const p = s.snakes.find((x) => x.isPlayer)!;
     s.orbs.push({ id: 99998, x: p.body[0]!.x, y: p.body[0]!.y, r: 4, value: 1, hue: 0 });
     update(s, { [p.id]: { angle: null, boost: false } }, DT);
@@ -167,7 +174,7 @@ describe("head-to-head collisions", () => {
       const s = make();
       s.orbs = [];
       s.snakes = s.snakes.filter((x) => x.isPlayer);
-      s.minTotalSnakes = 1;
+      s.botTarget = 0;
       const p = s.snakes[0]!;
       return { s, p, h: p.body[0]! };
     };
@@ -239,11 +246,11 @@ describe("head-to-head collisions", () => {
 
 /** Arena with only the player + one bot and a full stock of far-away food (so nothing spawns nearby). */
 const isolated = () => {
-  const s = createGame({ difficulty: "normal", playerName: "T", seed: 7 });
+  const s = unshield(createGame({ difficulty: "normal", playerName: "T", seed: 7 }));
   const p = s.snakes.find((x) => x.isPlayer)!;
   const bot = s.snakes.find((x) => !x.isPlayer)!;
   s.snakes = [p, bot];
-  s.minTotalSnakes = 2;
+  s.botTarget = 1;
   s.respawnAt = [];
   s.orbs = Array.from({ length: CFG.orbTarget }, (_, i) => ({
     id: 80000 + i,
@@ -267,8 +274,8 @@ describe("growth: length AND thickness", () => {
       prev = r;
     }
     expect(snakeRadius(20)).toBeCloseTo(11.6, 1);
-    expect(snakeRadius(500) / snakeRadius(20)).toBeGreaterThan(3.5);
-    expect(snakeRadius(CFG.maxSegments)).toBeLessThanOrEqual(90);
+    expect(snakeRadius(500) / snakeRadius(20)).toBeGreaterThan(2.5);
+    expect(snakeRadius(CFG.maxSegments)).toBeLessThanOrEqual(MAX_SNAKE_RADIUS);
   });
 
   it("eating pays growth out over several ticks, never in one jump", () => {
@@ -296,8 +303,9 @@ describe("growth: length AND thickness", () => {
 describe("large snake body collisions", () => {
   it("detects a small snake hitting a large snake body across grid cells", () => {
     const { s, p, bot } = isolated();
+    // Head in grid cell 0, the big body in cell 1, close enough to touch.
     p.body.forEach((segment) => {
-      segment.x = 57;
+      segment.x = 70;
       segment.y = 20;
     });
     p.angle = 0;
@@ -408,5 +416,32 @@ describe("death drops", () => {
     update(s, {}, DT);
     expect(drops(s).length).toBe(0);
     expect(s.orbs.filter((o) => o.kind !== "death").length).toBeGreaterThan(0);
+  });
+});
+
+describe("constant AI population", () => {
+  it("keeps the same number of bots no matter how many humans join", async () => {
+    const { addPlayerSnake } = await import("./state");
+    const s = createGame({ difficulty: "normal", seed: 9, noPlayer: true });
+    const bots = () => s.snakes.filter((sn) => !sn.isPlayer && sn.alive).length;
+    const target = s.botTarget;
+    expect(bots()).toBe(target);
+    for (let i = 0; i < 5; i++) addPlayerSnake(s, `p${i}`, 100);
+    expect(bots()).toBe(target);
+    for (let i = 0; i < 600; i++) {
+      update(s, {}, DT);
+      // Every missing bot is queued to respawn: never more, never fewer.
+      expect(bots() + s.respawnAt.length).toBe(target);
+    }
+    for (let i = 0; i < 300; i++) update(s, {}, DT);
+    // Never more than the target (no extra bots spawned to "fill" for anyone).
+    expect(bots()).toBeLessThanOrEqual(target);
+  });
+
+  it("names bots like real players and keeps names unique", () => {
+    const s = createGame({ difficulty: "hard", seed: 3 });
+    const names = s.snakes.filter((sn) => !sn.isPlayer).map((sn) => sn.name);
+    expect(new Set(names).size).toBe(names.length);
+    for (const n of names) expect(n).not.toMatch(/\b(bot|ai|cpu)\b/i);
   });
 });

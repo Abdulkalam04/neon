@@ -1,54 +1,42 @@
+import { randomInt } from "node:crypto";
+import type { Difficulty } from "../../src/game/core/types";
+import { ROOM_CODE_CHARS, ROOM_CODE_LENGTH } from "../../shared/protocol";
 import { Room } from "./room";
 
 const EMPTY_ROOM_TIMEOUT_MS = 30_000;
+/** Safety valve so a flood of "create" messages can't exhaust the server. */
+export const MAX_ROOMS = 200;
 
+/**
+ * Private rooms only. There is no public matchmaking: rooms are created on
+ * request (with a fresh unique code) and joined by that code.
+ */
 export class RoomManager {
   private rooms: Map<string, Room> = new Map();
-  private publicCounter = 1;
   private cleanupInterval: NodeJS.Timeout | null = null;
 
-  constructor() {
+  constructor(private readonly emptyRoomTimeoutMs = EMPTY_ROOM_TIMEOUT_MS) {
     this.cleanupInterval = setInterval(() => {
       this.cleanupEmptyRooms();
     }, 5000);
   }
 
-  public getOrCreatePublicRoom(region = "eu"): Room {
-    const reg = region || "eu";
-    for (const room of this.rooms.values()) {
-      if (!room.isPrivate && room.region === reg && room.hasSpace()) {
-        return room;
-      }
+  /** Creates a new room with a unique code, or null when the server is at capacity. */
+  public createRoom(difficulty: Difficulty): Room | null {
+    if (this.rooms.size >= MAX_ROOMS) {
+      this.cleanupEmptyRooms();
+      if (this.rooms.size >= MAX_ROOMS) return null;
     }
-
-    const roomId = `pub_${reg}_${this.publicCounter++}`;
-    const room = new Room(roomId, false, reg);
-    this.rooms.set(roomId, room);
-    return room;
-  }
-
-  public getOrCreatePrivateRoom(rawCode?: string): Room {
-    let code = (rawCode || "")
-      .trim()
-      .toUpperCase()
-      .replace(/[^A-Z0-9]/g, "")
-      .slice(0, 5);
-    if (code.length < 5) {
-      code = this.generateRoomCode();
-    }
-
-    const existing = this.rooms.get(code);
-    if (existing) {
-      return existing;
-    }
-
-    const room = new Room(code, true, "global");
+    let code = this.generateRoomCode();
+    for (let tries = 0; this.rooms.has(code) && tries < 50; tries++) code = this.generateRoomCode();
+    if (this.rooms.has(code)) return null;
+    const room = new Room(code, difficulty);
     this.rooms.set(code, room);
     return room;
   }
 
-  public getRoom(id: string): Room | undefined {
-    return this.rooms.get(id);
+  public getRoom(code: string): Room | undefined {
+    return this.rooms.get(code);
   }
 
   public getAllRooms(): Room[] {
@@ -57,9 +45,7 @@ export class RoomManager {
 
   public getTotalPlayers(): number {
     let count = 0;
-    for (const r of this.rooms.values()) {
-      count += r.clientCount;
-    }
+    for (const r of this.rooms.values()) count += r.clientCount;
     return count;
   }
 
@@ -86,7 +72,7 @@ export class RoomManager {
       if (
         room.clientCount === 0 &&
         room.emptySince !== null &&
-        now - room.emptySince >= EMPTY_ROOM_TIMEOUT_MS
+        now - room.emptySince >= this.emptyRoomTimeoutMs
       ) {
         room.destroy();
         this.rooms.delete(id);
@@ -95,10 +81,9 @@ export class RoomManager {
   }
 
   public generateRoomCode(): string {
-    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let code = "";
-    for (let i = 0; i < 5; i++) {
-      code += chars.charAt(Math.floor(Math.random() * chars.length));
+    for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
+      code += ROOM_CODE_CHARS.charAt(randomInt(ROOM_CODE_CHARS.length));
     }
     return code;
   }
@@ -108,9 +93,7 @@ export class RoomManager {
       clearInterval(this.cleanupInterval);
       this.cleanupInterval = null;
     }
-    for (const room of this.rooms.values()) {
-      room.destroy(code, reason);
-    }
+    for (const room of this.rooms.values()) room.destroy(code, reason);
     this.rooms.clear();
   }
 }

@@ -8,7 +8,9 @@ Capacitor app for Android and iOS.
 ## Features
 
 - Offline AI matches with Easy, Normal, and Hard difficulties.
-- Online multiplayer with quick play, regions, private rooms, and room codes.
+- Private multiplayer rooms: create a room, share its 5-character code, play
+  with friends. Every room is kept full of AI snakes (same count as solo on the
+  host's chosen difficulty), so there is no public matchmaking or region picker.
 - Snake customizer with illustrated skins, patterns, colors, eye styles, and
   boost effects.
 - Auto-adaptive, High, Medium, and Low graphics profiles, plus Battery Saver
@@ -112,44 +114,49 @@ npm ci
 npm run dev
 ```
 
-Open the Vite URL printed in the terminal. AI mode works without a multiplayer
-server. For local online play, run the server in another terminal and configure
-the client URL:
+Open the Vite URL printed in the terminal (`http://localhost:8080`). Play vs AI
+works without a server.
+
+### Rooms locally (laptop + phone)
+
+Run the room server in a second terminal:
 
 ```sh
-npm run server:dev
+npm run server:dev   # room server on port 3000 (dev mode)
+npm run dev          # game on http://localhost:8080
 ```
 
-The server defaults to port `3000`. Create `.env.local` for Vite with:
+No `.env.local` is needed: in development the client connects to
+`ws://<the host that served the page>:3000`, and `server:dev` passes `--dev`,
+which accepts browser origins on `localhost` and private LAN addresses
+(`192.168.x.x`, `10.x.x.x`, `172.16–31.x.x`). To play from a phone, join the
+same Wi-Fi, open `http://<laptop-LAN-IP>:8080` on the phone, and allow ports
+8080 and 3000 through the laptop firewall. Create a room on one device and type
+its code on the other.
 
-```dotenv
-VITE_WS_URL=ws://localhost:3000
-VITE_HTTP_URL=http://localhost:3000
-```
+On a plain-`http://` LAN address browsers block the clipboard, so the Share
+button shows the code to read out instead; on `https://` and in the Android app
+it copies or opens the share sheet.
 
-The server checks the browser's `Origin`. In PowerShell, allow the local Vite
-origin when starting it:
-
-```powershell
-$env:ALLOWED_ORIGINS = "http://localhost:5173"
-npm run server:dev
-```
-
-If Vite prints a different origin, use that exact origin. The server's
-`ALLOW_NO_ORIGIN` default is false.
+If port 3000 is taken, run `PORT=3100 npm run server:dev` and start Vite with
+`VITE_ROOM_SERVER_PORT=3100 npm run dev` (the LAN fallback keeps working).
+To point a dev build at a different server, set `VITE_WS_URL` (and optionally
+`VITE_HTTP_URL`) in `.env.local`, or enter the address under **Rooms →
+Advanced**. Outside `--dev` the server only accepts the exact origins in
+`ALLOWED_ORIGINS`.
 
 ### Environment variables
 
 | Variable                    | Used by               | Default / behavior                                                                                                                                                                     |
 | --------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `VITE_WS_URL`               | Client build          | In development the client can fall back to `ws://localhost:8080`; set it explicitly for the local server or production. Production multiplayer needs a configured secure `wss://` URL. |
+| `VITE_WS_URL`               | Client build          | The room server. In development it falls back to `ws://<page host>:3000`. Production builds need a secure `wss://` URL, otherwise Rooms shows "no room server configured". |
+| `VITE_ROOM_SERVER_PORT`     | Client dev build      | Port for the development fallback `ws://<page host>:<port>`; default `3000`.                                                                                                           |
 | `VITE_HTTP_URL`             | Client build          | Derived from the WebSocket origin (`wss` → `https`, `ws` → `http`) when unset; used for health/info endpoints.                                                                         |
 | `VITE_ERROR_REPORT_URL`     | Client build          | Optional error-report POST endpoint; unset means reports stay in console/on-device.                                                                                                    |
 | `VITE_TARGET`               | Client build          | `vite.app.config.ts` defines it as `app` for the static app build. It is not otherwise required.                                                                                       |
 | `PORT`                      | Server                | `3000`.                                                                                                                                                                                |
 | `ALLOWED_ORIGINS`           | Server                | Empty list; browser and WebSocket origins are rejected until configured. Comma-separated exact origins.                                                                                |
 | `ALLOW_NO_ORIGIN`           | Server                | `false`. Set to `true` only for native clients that truly omit `Origin`.                                                                                                               |
-| `RENDER_REGION`             | Server                | `singapore`.                                                                                                                                                                           |
 | `npm_package_version`       | Server                | `1.0.0` if npm does not provide the package version.                                                                                                                                   |
 | `ANDROID_KEYSTORE_PATH`     | Android release build | Optional fallback when `android/keystore.properties` does not specify the signing file.                                                                                                |
 | `ANDROID_KEYSTORE_PASSWORD` | Android release build | Optional environment fallback; otherwise read from local signing properties.                                                                                                           |
@@ -243,8 +250,13 @@ before the production build to enable online play.
 
 The server is a separate Node service. Render uses the repository Blueprint in
 [`render.yaml`](./render.yaml), with `/health` as its health check. Set
-`ALLOWED_ORIGINS` to the website and native app origins. Rooms are held in
-memory, so run one instance without autoscaling. Follow
+`ALLOWED_ORIGINS` to the website and native app origins (the Blueprint comment
+lists the Capacitor ones). There is one room server and no public lobby: rooms
+are created on demand, held in memory, and closed 30 s after the last player
+leaves, so run one instance without autoscaling. Point the client at it with
+`VITE_WS_URL=wss://<your-service>.onrender.com` before `npm run build` /
+`npm run build:app`. The Blueprint's `region` is only where Render hosts the
+service. Follow
 [the Render deployment guide](./docs/DEPLOY_RENDER.md).
 
 ### Android and iOS

@@ -21,7 +21,7 @@ describe("WebSocketConnection", () => {
   });
 
   it("connects to server, receives state, and measures ping", async () => {
-    const conn = new WebSocketConnection("eu", `ws://127.0.0.1:${serverInstance.port}`);
+    const conn = new WebSocketConnection(`ws://127.0.0.1:${serverInstance.port}`);
 
     let receivedState = false;
     conn.onState((snap) => {
@@ -30,7 +30,9 @@ describe("WebSocketConnection", () => {
       }
     });
 
-    await conn.connect("Tester", DEFAULT_SKIN);
+    const room = await conn.connect("Tester", DEFAULT_SKIN, { create: "easy" });
+    expect(room.code).toMatch(/^[A-Z2-9]{5}$/);
+    expect(room.difficulty).toBe("easy");
     expect(conn.currentStatus).toBe("connected");
     const connectedPlayer = serverInstance.roomManager
       .getAllRooms()
@@ -51,9 +53,9 @@ describe("WebSocketConnection", () => {
     expect(conn.currentStatus).toBe("disconnected");
   });
 
-  it("transitions to reconnecting when socket is dropped", async () => {
-    const conn = new WebSocketConnection("eu", `ws://127.0.0.1:${serverInstance.port}`);
-    await conn.connect("Tester", DEFAULT_SKIN);
+  it("transitions to reconnecting when socket is dropped and rejoins the same room", async () => {
+    const conn = new WebSocketConnection(`ws://127.0.0.1:${serverInstance.port}`);
+    const room = await conn.connect("Tester", DEFAULT_SKIN, { create: "normal" });
     expect(conn.currentStatus).toBe("connected");
 
     let sawReconnecting = false;
@@ -72,7 +74,34 @@ describe("WebSocketConnection", () => {
     }
 
     expect(sawReconnecting).toBe(true);
+    const back = Date.now();
+    while (conn.currentStatus !== "connected" && Date.now() - back < 5000) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(conn.currentStatus).toBe("connected");
+    // Reconnect joined the existing room by code; it did not create a second one.
+    expect(conn.room?.code).toBe(room.code);
+    expect(serverInstance.roomManager.getRoomCount()).toBe(1);
     conn.disconnect();
     expect(conn.currentStatus).toBe("disconnected");
+  });
+
+  it("rejects with a typed, friendly error for an unknown room", async () => {
+    const conn = new WebSocketConnection(`ws://127.0.0.1:${serverInstance.port}`);
+    await expect(conn.connect("Tester", DEFAULT_SKIN, { join: "ZZZZZ" })).rejects.toMatchObject({
+      name: "RoomConnectionError",
+      code: "ROOM_NOT_FOUND",
+    });
+    expect(conn.currentStatus).toBe("disconnected");
+  });
+
+  it("reports an unreachable server as UNREACHABLE", async () => {
+    const port = serverInstance.port;
+    await serverInstance.close();
+    const conn = new WebSocketConnection(`ws://127.0.0.1:${port}`);
+    await expect(conn.connect("Tester", DEFAULT_SKIN, { create: "easy" })).rejects.toMatchObject({
+      code: "UNREACHABLE",
+    });
+    conn.disconnect();
   });
 });

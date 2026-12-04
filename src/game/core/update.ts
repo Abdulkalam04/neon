@@ -1,11 +1,20 @@
 import { thinkBots, type WorldGrids } from "./ai";
-import { CFG, DIFFICULTY, segmentSpacing, snakeRadius } from "./config";
+import {
+  bodyHitRadius,
+  CFG,
+  DIFFICULTY,
+  headHitRadius,
+  MAX_BODY_HIT_RADIUS,
+  MAX_ORB_RADIUS,
+  SEGMENT_STRIDE,
+  snakeRadius,
+} from "./config";
 import { clearGrid, createGrid, gridInsert, gridQuery } from "./grid";
+import { advanceBody, isShielded, pointSegmentDistance, turnToward } from "./motion";
 import { rand } from "./rng";
 import { addOrb, dropSnakeFood, spawnBot, spawnFood } from "./state";
 import type { GameState, Inputs, Snake } from "./types";
 
-const TAU = Math.PI * 2;
 interface UpdateScratch {
   grids: WorldGrids;
   eatenOrbs: Set<number>;
@@ -13,6 +22,9 @@ interface UpdateScratch {
   deadSnakes: [Snake, Snake | null][];
   aliveSnakes: Snake[];
   aliveSnakeIndices: number[];
+  /** Head position of each snake (by array index) before this tick's movement. */
+  prevHeadX: number[];
+  prevHeadY: number[];
 }
 
 const updateScratchByState = new WeakMap<GameState, UpdateScratch>();
@@ -30,18 +42,13 @@ function getUpdateScratch(state: GameState): UpdateScratch {
       deadSnakes: [],
       aliveSnakes: [],
       aliveSnakeIndices: [],
+      prevHeadX: [],
+      prevHeadY: [],
     };
     updateScratchByState.set(state, scratch);
   }
   return scratch;
 }
-
-const angDiff = (a: number, b: number) => {
-  let d = (a - b) % TAU;
-  if (d > Math.PI) d -= TAU;
-  if (d < -Math.PI) d += TAU;
-  return d;
-};
 
 /**
  * Advances the simulation by dt seconds and returns the state.
@@ -53,7 +60,15 @@ export function update(state: GameState, inputs: Inputs, dt: number): GameState 
   state.tick++;
   state.events.length = 0;
 
-  for (const s of state.snakes) if (s.alive) moveSnake(state, s, inputs, dt);
+  scratch.prevHeadX.length = state.snakes.length;
+  scratch.prevHeadY.length = state.snakes.length;
+  for (let i = 0; i < state.snakes.length; i++) {
+    const s = state.snakes[i]!;
+    const h = s.body[0];
+    scratch.prevHeadX[i] = h ? h.x : 0;
+    scratch.prevHeadY[i] = h ? h.y : 0;
+    if (s.alive) moveSnake(state, s, inputs, dt);
+  }
 
   const grids = buildGrids(state, scratch.grids);
   attractFood(state, grids, dt);
@@ -66,14 +81,12 @@ export function update(state: GameState, inputs: Inputs, dt: number): GameState 
 
   // Remove dead bots, schedule replacements, refill food.
   let writeSnake = 0;
-  let humanCount = 0;
   let currentBots = 0;
   for (let i = 0; i < state.snakes.length; i++) {
     const snake = state.snakes[i]!;
     if (!snake.alive && !snake.isPlayer) continue;
     state.snakes[writeSnake++] = snake;
-    if (snake.isPlayer && snake.alive) humanCount++;
-    else if (!snake.isPlayer) currentBots++;
+    if (!snake.isPlayer) currentBots++;
   }
   state.snakes.length = writeSnake;
 
@@ -81,13 +94,14 @@ export function update(state: GameState, inputs: Inputs, dt: number): GameState 
   for (let i = 0; i < state.respawnAt.length; i++) {
     const tick = state.respawnAt[i]!;
     if (tick > state.tick) state.respawnAt[writeRespawn++] = tick;
-    else spawnBot(state);
+    else if (currentBots < state.botTarget) {
+      spawnBot(state);
+      currentBots++; // count it, or a second replacement gets scheduled
+    }
   }
   state.respawnAt.length = writeRespawn;
-  const targetBots =
-    state.minTotalSnakes !== undefined
-      ? Math.max(0, state.minTotalSnakes - humanCount)
-      : DIFFICULTY[state.difficulty].bots;
+  // Constant AI population: the number of humans never changes it.
+  const targetBots = state.botTarget;
   const missingBots = Math.max(0, targetBots - currentBots - state.respawnAt.length);
   for (let i = 0; i < missingBots; i++) state.respawnAt.push(state.tick + CFG.respawnDelayTicks);
   // Death drops do not count towards the ambient food target, otherwise a big
@@ -95,7 +109,8 @@ export function update(state: GameState, inputs: Inputs, dt: number): GameState 
   expireDeathOrbs(state);
   let ambient = 0;
   for (const o of state.orbs) if (o.kind !== "death") ambient++;
-  for (let i = 0; i < 6 && ambient < CFG.orbTarget; i++, ambient++) spawnFood(state);
+  for (let i = 0; i < CFG.foodSpawnPerTick && ambient < CFG.orbTarget; i++, ambient++)
+    spawnFood(state);
 
   return state;
 }
@@ -111,14 +126,7 @@ function moveSnake(state: GameState, s: Snake, inputs: Inputs, dt: number) {
     target = s.ai!.targetAngle;
     wantBoost = s.ai!.boost;
   }
-  const diff = DIFFICULTY[state.difficulty];
-  const base = s.isPlayer ? CFG.turnRate : CFG.turnRate * diff.turn;
-  const turn = base / (1 + Math.max(0, s.length - CFG.startLength) / 700);
-  if (target !== null) {
-    const d = angDiff(target, s.angle);
-    const m = turn * dt;
-    s.angle += Math.max(-m, Math.min(m, d));
-  }
+  turnToward(s, target, s.isPlayer ? 1 : DIFFICULTY[state.difficulty].turn, dt);
 
   s.boosting = wantBoost && s.length > CFG.minBoostLength;
   if (s.boosting) {
@@ -137,33 +145,7 @@ function moveSnake(state: GameState, s: Snake, inputs: Inputs, dt: number) {
       );
     }
   }
-
-  const speed = s.boosting ? CFG.boostSpeed : CFG.speed;
-  const head = s.body[0]!;
-  head.x += Math.cos(s.angle) * speed * dt;
-  head.y += Math.sin(s.angle) * speed * dt;
-
-  // Chain constraint: each segment follows the previous one at fixed spacing.
-  const sp = segmentSpacing(snakeRadius(s.length));
-  for (let i = 1; i < s.body.length; i++) {
-    const prev = s.body[i - 1]!,
-      cur = s.body[i]!;
-    const dx = prev.x - cur.x,
-      dy = prev.y - cur.y;
-    const d = Math.hypot(dx, dy);
-    if (d > sp) {
-      const k = (d - sp) / d;
-      cur.x += dx * k;
-      cur.y += dy * k;
-    }
-  }
-
-  const n = Math.min(CFG.maxSegments, Math.max(2, Math.floor(s.length)));
-  while (s.body.length < n) {
-    const t = s.body[s.body.length - 1]!;
-    s.body.push({ x: t.x, y: t.y });
-  }
-  if (s.body.length > n) s.body.length = n;
+  advanceBody(s, dt);
 }
 
 function buildGrids(state: GameState, grids: WorldGrids): WorldGrids {
@@ -173,7 +155,7 @@ function buildGrids(state: GameState, grids: WorldGrids): WorldGrids {
     const snake = state.snakes[si]!;
     if (!snake.alive) continue;
     for (let i = 0; i < snake.body.length; i++)
-      gridInsert(grids.bodies, snake.body[i]!.x, snake.body[i]!.y, si * 4096 + i);
+      gridInsert(grids.bodies, snake.body[i]!.x, snake.body[i]!.y, si * SEGMENT_STRIDE + i);
   }
   for (let i = 0; i < state.orbs.length; i++) {
     const orb = state.orbs[i]!;
@@ -215,7 +197,10 @@ function eatFood(state: GameState, grids: WorldGrids, eaten: Set<number>) {
     if (!s.alive) continue;
     const h = s.body[0]!;
     const reach = snakeRadius(s.length) + 10;
-    gridQuery(grids.orbs, h.x, h.y, reach + 10, (oi) => {
+    // The eat test is `distance < reach + o.r`, so the query must cover the
+    // biggest orb radius (death drops reach 26 px). It used to be `reach + 10`,
+    // which silently skipped big death orbs whose centre sat in a farther cell.
+    gridQuery(grids.orbs, h.x, h.y, reach + MAX_ORB_RADIUS, (oi) => {
       if (eaten.has(oi)) return;
       const o = state.orbs[oi]!;
       const rr = reach + o.r;
@@ -225,7 +210,14 @@ function eatFood(state: GameState, grids: WorldGrids, eaten: Set<number>) {
         // both length and thickness swell smoothly instead of popping.
         s.growth += o.value;
         if (s.isPlayer)
-          state.events.push({ type: "eat", snakeId: s.id, x: o.x, y: o.y, value: o.value });
+          state.events.push({
+            type: "eat",
+            snakeId: s.id,
+            x: o.x,
+            y: o.y,
+            value: o.value,
+            hue: o.hue,
+          });
       }
     });
   }
@@ -283,13 +275,18 @@ function expireDeathOrbs(state: GameState) {
 }
 
 /**
- * Returns [victim, killer|null] pairs.
+ * Returns [victim, killer|null] pairs. Slither rules:
+ *   - Leaving the arena kills (no killer).
+ *   - Head-to-head: the longer snake survives and gets the kill; within one
+ *     segment of each other both die.
+ *   - A head touching another snake's BODY kills the snake whose head it is.
+ *   - A snake never collides with its own body.
+ *   - Snakes killed this tick stop colliding immediately; shielded (just
+ *     spawned) snakes neither die from nor cause body/head collisions.
  *
- * Head-to-head rule:
- *   - Larger snake (by length) survives; smaller dies with the larger as killer.
- *   - If lengths are within 1 segment of each other both die (no killer).
- *   - A head hitting a body segment still kills the snake whose head hit.
- *   - Each death is processed once; already-doomed snakes skip further checks.
+ * Hit circles match the drawn body (see drawnSegmentRadius in config.ts) and
+ * the head test is SWEPT from last tick's head position to the new one, so a
+ * boosting snake cannot tunnel through a thin tail between two ticks.
  */
 function findCollisions(
   state: GameState,
@@ -305,77 +302,70 @@ function findCollisions(
   alive.length = 0;
   aliveIndices.length = 0;
 
-  // First pass: boundary kills (no killer).
+  // Boundary kills (no killer).
   for (const s of state.snakes) {
     if (!s.alive) continue;
     const h = s.body[0]!;
-    const hr = snakeRadius(s.length);
-    if (Math.hypot(h.x, h.y) > state.worldRadius - hr) scheduleCollision(scratch, s, null);
+    if (Math.hypot(h.x, h.y) > state.worldRadius - snakeRadius(s.length)) {
+      scheduleCollision(scratch, s, null);
+    }
   }
 
-  // Second pass: head-to-head and head-to-body.
-  // We only look at pairs once (si < oi) for head-to-head so the rule applies
-  // symmetrically regardless of snake order in the array.
   for (let i = 0; i < state.snakes.length; i++) {
     const snake = state.snakes[i]!;
-    if (!snake.alive || doomed.has(snake.id)) continue;
+    if (!snake.alive || doomed.has(snake.id) || isShielded(snake, state.tick)) continue;
     alive.push(snake);
     aliveIndices.push(i);
   }
 
-  // Resolve head-to-head pairs first; outcomes are committed before head-to-body
-  // so an already-doomed snake's body doesn't cause a second kill.
+  // Head-to-head first, so its outcome is committed before head-to-body.
   for (let a = 0; a < alive.length; a++) {
     const sa = alive[a]!;
-    const sia = aliveIndices[a]!;
     const ha = sa.body[0]!;
-    const hra = snakeRadius(sa.length);
+    const hra = headHitRadius(snakeRadius(sa.length));
     for (let b = a + 1; b < alive.length; b++) {
       const sb = alive[b]!;
-      const sib = aliveIndices[b]!;
-      if (sib === sia) continue; // shouldn't happen but guard anyway
       const hb = sb.body[0]!;
-      const hrb = snakeRadius(sb.length);
-      // Check whether the two heads overlap (use index 0 for both heads).
-      const rr = hra * 0.8 + hrb * 0.8;
-      if ((hb.x - ha.x) ** 2 + (hb.y - ha.y) ** 2 < rr * rr) {
-        const lenA = sa.length,
-          lenB = sb.length;
-        if (Math.abs(lenA - lenB) <= 1) {
-          // Equal — both die.
-          scheduleCollision(scratch, sa, null);
-          scheduleCollision(scratch, sb, null);
-        } else if (lenA > lenB) {
-          // A wins.
-          scheduleCollision(scratch, sb, sa);
-        } else {
-          // B wins.
-          scheduleCollision(scratch, sa, sb);
-        }
-      }
+      const rr = hra + headHitRadius(snakeRadius(sb.length));
+      if ((hb.x - ha.x) ** 2 + (hb.y - ha.y) ** 2 >= rr * rr) continue;
+      const lenA = sa.length,
+        lenB = sb.length;
+      if (Math.abs(lenA - lenB) <= 1) {
+        scheduleCollision(scratch, sa, null);
+        scheduleCollision(scratch, sb, null);
+      } else if (lenA > lenB) scheduleCollision(scratch, sb, sa);
+      else scheduleCollision(scratch, sa, sb);
     }
   }
 
-  // Head-to-body pass (skip snakes already doomed).
-  for (let si = 0; si < state.snakes.length; si++) {
-    const s = state.snakes[si]!;
-    if (!s.alive || doomed.has(s.id)) continue;
+  // Head-to-body, swept along this tick's head movement.
+  for (let k = 0; k < alive.length; k++) {
+    const s = alive[k]!;
+    const si = aliveIndices[k]!;
+    if (doomed.has(s.id)) continue;
     const h = s.body[0]!;
-    const hr = snakeRadius(s.length);
+    const px = scratch.prevHeadX[si] ?? h.x;
+    const py = scratch.prevHeadY[si] ?? h.y;
+    const hr = headHitRadius(snakeRadius(s.length));
+    const midX = (h.x + px) / 2,
+      midY = (h.y + py) / 2;
+    const reach = Math.hypot(h.x - px, h.y - py) / 2 + hr + MAX_BODY_HIT_RADIUS;
     let killer: Snake | null = null;
-    gridQuery(grids.bodies, h.x, h.y, hr + snakeRadius(CFG.maxSegments), (v) => {
-      const oi = Math.floor(v / 4096);
-      if (oi === si) return false;
+    let best = Infinity;
+    gridQuery(grids.bodies, midX, midY, reach, (v) => {
+      const oi = Math.floor(v / SEGMENT_STRIDE);
+      if (oi === si) return false; // never collide with yourself
+      const segIdx = v % SEGMENT_STRIDE;
+      if (segIdx === 0) return false; // heads are handled above
       const o = state.snakes[oi]!;
-      const segIdx = v % 4096;
-      // Skip the opponent's head segment — handled above in head-to-head pass.
-      if (segIdx === 0) return false;
-      if (!o.alive || doomed.has(o.id)) return false;
-      const p = o.body[segIdx]!;
-      const rr = hr * 0.8 + snakeRadius(o.length) * 0.8;
-      if ((p.x - h.x) ** 2 + (p.y - h.y) ** 2 < rr * rr) {
+      if (!o.alive || doomed.has(o.id) || isShielded(o, state.tick)) return false;
+      const p = o.body[segIdx];
+      if (!p) return false;
+      const rr = hr + bodyHitRadius(snakeRadius(o.length), segIdx, o.body.length);
+      const d = pointSegmentDistance(p.x, p.y, px, py, h.x, h.y);
+      if (d < rr && d - rr < best) {
+        best = d - rr;
         killer = o;
-        return true;
       }
       return false;
     });
@@ -405,6 +395,11 @@ function killSnake(state: GameState, s: Snake, killer: Snake | null) {
   state.events.push({
     type: "death",
     snakeId: s.id,
+    victimName: s.name,
+    x: s.body[0]?.x ?? 0,
+    y: s.body[0]?.y ?? 0,
+    hue: s.hue,
+    length: Math.round(s.length),
     killerId: killer?.id ?? null,
     killerName: killer?.name ?? null,
     isPlayer: s.isPlayer,

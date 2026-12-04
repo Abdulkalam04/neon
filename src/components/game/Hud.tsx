@@ -1,26 +1,49 @@
-import type { ReactNode } from "react";
-import type { GraphicsQuality, JoystickSize } from "@/lib/store";
-import type { AutoTier } from "@/lib/qualityProfile";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { JoystickSize } from "@/lib/store";
 
-export interface HudData {
-  rows: { id: number; name: string; score: number; me: boolean }[];
-  score: number;
-  rank: number;
-  total: number;
-  kills: number;
-  boosting: boolean;
-  /** 0..1 how much boost fuel (length above the minimum) is left. */
-  fuel: number;
-  canBoost: boolean;
-}
+export type { HudData, LeaderRow } from "@/game/flow/hud";
+import type { HudData, LeaderRow } from "@/game/flow/hud";
+import type { KillFeedEntry } from "@/game/flow/killFeed";
 
 export interface DeathStats {
   killedBy: string | null;
+  /** Length when the snake died. */
+  finalLength?: number;
   finalScore: number;
   rank?: number;
   bestScore: number;
   seconds: number;
   kills: number;
+}
+
+/** Animates a number towards its target (instant when reduced motion is on). */
+function useCountUp(target: number, durationMs = 400): number {
+  const [shown, setShown] = useState(target);
+  const from = useRef(target);
+  const shownRef = useRef(target);
+  shownRef.current = shown;
+  useEffect(() => {
+    const reduce =
+      typeof window !== "undefined" &&
+      (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ||
+        document.documentElement.dataset["reduceMotion"] === "true");
+    if (reduce || Math.abs(target - shownRef.current) < 2) {
+      setShown(target);
+      return;
+    }
+    from.current = shownRef.current;
+    const start = performance.now();
+    let raf = 0;
+    const tick = (now: number) => {
+      const k = Math.min(1, (now - start) / durationMs);
+      const eased = 1 - (1 - k) ** 3;
+      setShown(Math.round(from.current + (target - from.current) * eased));
+      if (k < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [target, durationMs]);
+  return shown;
 }
 
 export function ScorePanel({
@@ -32,14 +55,20 @@ export function ScorePanel({
   muted: boolean;
   onToggleMute: () => void;
 }) {
+  const length = useCountUp(data.length);
+  const scoreShown = useCountUp(data.score);
   return (
     <div className="glass hud-card pointer-events-auto rounded-xl px-3 py-2">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="text-xs tracking-widest text-foreground/90 uppercase">Score</p>
-          <p className="font-display text-2xl leading-tight text-primary tabular-nums">
-            {data.score}
+          <p className="text-xs tracking-widest text-foreground/90 uppercase">Length</p>
+          <p
+            className="font-display text-2xl leading-tight text-primary tabular-nums"
+            aria-live="off"
+          >
+            {length}
           </p>
+          <p className="text-[11px] text-foreground/80 tabular-nums">Score {scoreShown}</p>
         </div>
         <button
           onClick={onToggleMute}
@@ -59,24 +88,94 @@ export function ScorePanel({
   );
 }
 
-export function Leaderboard({ rows }: { rows: HudData["rows"] }) {
+/** FLIP animation: rows slide to their new place when the order changes. */
+function useReorderAnimation(listRef: React.RefObject<HTMLOListElement | null>, order: string) {
+  const positions = useRef(new Map<string, number>());
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const next = new Map<string, number>();
+    for (const el of Array.from(list.children) as HTMLElement[]) {
+      const key = el.dataset["key"];
+      if (!key) continue;
+      const top = el.offsetTop;
+      next.set(key, top);
+      const prev = positions.current.get(key);
+      if (reduce || prev === undefined || prev === top) continue;
+      el.animate([{ transform: `translateY(${prev - top}px)` }, { transform: "translateY(0)" }], {
+        duration: 280,
+        easing: "cubic-bezier(.2,.8,.2,1)",
+      });
+    }
+    positions.current = next;
+  }, [listRef, order]);
+}
+
+function LeaderItem({ r }: { r: LeaderRow }) {
   return (
-    <div className="glass hud-card w-40 rounded-xl p-2 sm:w-48">
+    <li
+      data-key={r.id}
+      className={`flex justify-between gap-2 rounded px-1.5 ${r.me ? "bg-primary/15 font-bold text-primary" : "text-foreground"}`}
+    >
+      <span className="truncate">
+        <span className="text-muted-foreground tabular-nums">{r.rank}.</span> {r.name}
+      </span>
+      <span className="tabular-nums">{r.score}</span>
+    </li>
+  );
+}
+
+export function Leaderboard({ rows, myRow }: { rows: LeaderRow[]; myRow?: LeaderRow | null }) {
+  const listRef = useRef<HTMLOListElement>(null);
+  useReorderAnimation(listRef, rows.map((r) => r.id).join(","));
+  return (
+    <div className="glass hud-card w-40 rounded-xl p-2 sm:w-48" aria-label="Leaderboard">
       <p className="mb-1 text-xs tracking-widest text-foreground uppercase">Leaderboard</p>
-      <ol className="space-y-0.5 text-xs sm:text-sm">
-        {rows.map((r, i) => (
-          <li
-            key={r.id}
-            className={`flex justify-between gap-2 rounded px-1.5 text-sm ${r.me ? "bg-primary/15 font-bold text-primary" : "text-foreground"}`}
-          >
-            <span className="truncate">
-              <span className="text-muted-foreground">{i + 1}.</span> {r.name}
-            </span>
-            <span className="tabular-nums">{r.score}</span>
-          </li>
+      <ol ref={listRef} className="relative space-y-0.5 text-xs sm:text-sm">
+        {rows.map((r) => (
+          <LeaderItem key={r.id} r={r} />
         ))}
       </ol>
+      {myRow && (
+        <ol
+          className="mt-1 border-t border-border/60 pt-1 text-xs sm:text-sm"
+          aria-label="Your rank"
+        >
+          <LeaderItem r={myRow} />
+        </ol>
+      )}
     </div>
+  );
+}
+
+/** Last few kills, newest on top; your own kills/deaths are highlighted. */
+export function KillFeed({ entries }: { entries: KillFeedEntry[] }) {
+  if (entries.length === 0) return null;
+  return (
+    <ul
+      className="kill-feed pointer-events-none flex flex-col items-start gap-1"
+      aria-label="Kill feed"
+    >
+      {entries.map((e) => (
+        <li key={e.key} className={`kill-feed-item ${e.mine ? "is-mine" : ""}`}>
+          {e.killer ? (
+            <>
+              <b className="truncate">{e.killer}</b>
+              <span aria-label="ate" className="text-accent">
+                ⟶
+              </span>
+              <span className="truncate">{e.victim}</span>
+            </>
+          ) : (
+            <>
+              <span className="truncate">{e.victim}</span>
+              <span className="text-muted-foreground">hit the wall</span>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -122,8 +221,7 @@ export function PauseMenu(props: {
   volume: number;
   vibrationEnabled: boolean;
   showFps: boolean;
-  quality: GraphicsQuality;
-  autoTier: AutoTier;
+  performanceMode: boolean;
   controlScale: number;
   joystickSize?: JoystickSize;
   joystickOpacity?: number;
@@ -137,7 +235,7 @@ export function PauseMenu(props: {
   onVolume: (v: number) => void;
   onVibrationEnabled: (enabled: boolean) => void;
   onShowFps: (s: boolean) => void;
-  onQuality: (q: GraphicsQuality) => void;
+  onPerformanceMode: (enabled: boolean) => void;
   onControlScale: (scale: number) => void;
   onJoystickSize?: (size: JoystickSize) => void;
   onJoystickOpacity?: (opacity: number) => void;
@@ -192,13 +290,16 @@ export function PauseMenu(props: {
             </button>
           ))}
         <div className="flex w-full flex-col gap-4">
-          <Setting label="Graphics">
+          <Setting label="Performance mode">
             <Seg
-              options={["Auto", "High", "Medium", "Low"]}
-              value={props.quality[0]!.toUpperCase() + props.quality.slice(1)}
-              onPick={(value) => props.onQuality(value.toLowerCase() as GraphicsQuality)}
+              options={["On", "Off"]}
+              value={props.performanceMode ? "On" : "Off"}
+              onPick={(value) => props.onPerformanceMode(value === "On")}
             />
           </Setting>
+          <p className="-mt-3 text-right text-xs text-muted-foreground">
+            Fewer particles &amp; shadows. Food, snakes and resolution stay the same.
+          </p>
           <Setting label="Reduce motion">
             <Seg
               options={["On", "Off"]}
@@ -259,11 +360,6 @@ export function PauseMenu(props: {
               onPick={(value) => props.onShowFps(value === "On")}
             />
           </Setting>
-          {props.quality === "auto" && (
-            <p className="-mt-3 text-right text-xs text-muted-foreground">
-              Adaptive · Tier {props.autoTier} (0 low — 3 high)
-            </p>
-          )}
           <Setting label="Sound">
             <Seg
               options={["On", "Off"]}
@@ -384,11 +480,12 @@ export function DeathScreen({
         {stats.killedBy ? <>You were eaten by {stats.killedBy}</> : <>You hit the arena wall</>}
       </h2>
       <div className="mt-8 grid w-full grid-cols-2 gap-3">
-        <Stat label="Final score" value={stats.finalScore} />
-        <Stat label="Final rank" value={stats.rank ? `#${stats.rank}` : "—"} />
-        <Stat label="Longest length" value={stats.bestScore} />
-        <Stat label="Survival time" value={`${mm}:${ss}`} />
+        <Stat label="Length" value={stats.finalLength ?? "—"} />
         <Stat label="Kills" value={stats.kills} />
+        <Stat label="Time alive" value={`${mm}:${ss}`} />
+        <Stat label="Final rank" value={stats.rank ? `#${stats.rank}` : "—"} />
+        <Stat label="Score" value={stats.finalScore} />
+        <Stat label="Best score" value={stats.bestScore} />
       </div>
       <div className="mt-8 flex flex-wrap justify-center gap-3">
         <button

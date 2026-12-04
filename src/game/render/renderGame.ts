@@ -1,4 +1,16 @@
-import { CFG, snakeRadius, type GameState, type Orb, type Snake, type Vec } from "@/game/core";
+import {
+  CFG,
+  MAX_ORB_RADIUS,
+  snakeRadius,
+  type GameState,
+  type Orb,
+  type Snake,
+  type Vec,
+} from "@/game/core";
+import { gridQueryRect } from "@/game/core/grid";
+import { isShielded } from "@/game/core/motion";
+import { drawEffects, type Effects } from "./effects";
+import { getOrbIndex } from "@/game/core/orbIndex";
 import {
   drawSnake,
   type DrawSnakeOptions,
@@ -7,19 +19,19 @@ import {
   DEFAULT_SKIN,
   clearDrawSnakeCaches,
 } from "./drawSnake";
-import { QUALITY_PRESETS, type QualityProfile } from "@/lib/qualityProfile";
+import { VISUAL_PROFILE, type VisualProfile } from "@/lib/qualityProfile";
+import { baseZoomFor, growthZoomFactor } from "@/game/client/viewport";
 
 // Reusable scratch buffer for downsampled body points — avoids a new array allocation
 // every frame per visible snake. Cleared and refilled in renderGame().
 const ptsBuffer: Vec[] = [];
+/** Pooled points for the waved body (render-only copies; physics bodies are untouched). */
+const wavePool: Vec[] = [];
+const wavedBuffer: Vec[] = [];
 const orderedSnakes: Snake[] = [];
 const visibleNormalOrbs: Orb[] = [];
 const visibleDeathOrbs: Orb[] = [];
 const snakeDrawOptions: DrawSnakeOptions = {};
-const snakeVariants = new WeakMap<
-  SnakeSkin,
-  { low: SnakeSkin; medium: SnakeSkin; simplified: SnakeSkin }
->();
 
 export interface Camera {
   x: number;
@@ -37,26 +49,83 @@ export function createCamera(): Camera {
   return { x: 0, y: 0, zoom: 1, baseZoom: 1 };
 }
 
-/** Follows the player's head and zooms out as it grows. */
+/**
+ * Follows the player's head and zooms out as it grows. `dt` is real elapsed
+ * seconds, so the camera eases at the same speed at 30, 60 or 144 fps. The base
+ * zoom comes from a fixed world-unit reference (see viewport.ts), so every
+ * screen size sees the same amount of arena.
+ */
 export function updateCamera(cam: Camera, state: GameState, view: View, dt: number) {
+  const base = baseZoomFor(view.w, view.h);
+  const rescale = cam.baseZoom > 0 && base !== cam.baseZoom ? base / cam.baseZoom : 1;
+  cam.baseZoom = base;
+  // A resize / rotation keeps the same world framing instead of easing from the old zoom.
+  if (rescale !== 1) cam.zoom *= rescale;
   const p = findPlayerSnake(state);
-  if (p) {
-    const h = p.body[0]!;
-    const k = 1 - Math.exp(-dt * 10);
-    cam.x += (h.x - cam.x) * k;
-    cam.y += (h.y - cam.y) * k;
-    const base = Math.max(0.78, Math.min(1.12, Math.min(view.w, view.h) / 680));
-    cam.baseZoom = base;
-    // Zoom out as the snake gets thicker so a big snake still sees enough of the arena.
-    const size = Math.max(0.5, Math.pow(snakeRadius(CFG.startLength) / snakeRadius(p.length), 0.3));
-    cam.zoom += (base * size - cam.zoom) * (1 - Math.exp(-dt * 2));
+  if (!p || !p.alive) return;
+  const h = p.body[0]!;
+  const k = 1 - Math.exp(-Math.max(0, dt) * 12);
+  cam.x += (h.x - cam.x) * k;
+  cam.y += (h.y - cam.y) * k;
+  const target = base * growthZoomFactor(p.length);
+  cam.zoom += (target - cam.zoom) * (1 - Math.exp(-Math.max(0, dt) * 2));
+}
+
+/** Puts the camera on the player instantly (spawn, respawn, first frame). */
+export function snapCamera(cam: Camera, state: GameState, view: View) {
+  const base = baseZoomFor(view.w, view.h);
+  cam.baseZoom = base;
+  const p = findPlayerSnake(state);
+  if (!p) {
+    cam.zoom = base;
+    return;
   }
+  cam.x = p.body[0]!.x;
+  cam.y = p.body[0]!.y;
+  cam.zoom = base * growthZoomFactor(p.length);
+}
+
+/** Food is never drawn smaller than this many CSS pixels (core radius), at any zoom. */
+export const MIN_FOOD_SCREEN_RADIUS = 2.6;
+
+/**
+ * Collects every orb whose centre lies inside the rectangle, split into
+ * ordinary food and death drops. No count cap of any kind: what is on screen
+ * is drawn. Uses the per-tick spatial orb index instead of scanning all orbs.
+ */
+export function collectVisibleOrbs(
+  state: GameState,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  normalOut: Orb[],
+  deathOut: Orb[],
+) {
+  normalOut.length = 0;
+  deathOut.length = 0;
+  const orbs = state.orbs;
+  gridQueryRect(getOrbIndex(state), minX, minY, maxX, maxY, (i) => {
+    const o = orbs[i];
+    if (!o || o.x < minX || o.x > maxX || o.y < minY || o.y > maxY) return;
+    if (o.kind === "death") deathOut.push(o);
+    else normalOut.push(o);
+  });
+}
+
+/** 0..1 scale-in for freshly spawned food so it appears smoothly instead of popping. */
+export function orbPopIn(o: Orb, tick: number): number {
+  if (o.born === undefined || o.kind === "death") return 1;
+  const age = (tick - o.born) / 18;
+  return age >= 1 ? 1 : Math.max(0.15, age);
 }
 
 /** Compensates for camera zoom while keeping the starting-size rendering unchanged. */
 export function orbScreenScale(zoom: number, refZoom = 1): number {
   if (!Number.isFinite(zoom) || zoom <= 0 || !Number.isFinite(refZoom) || refZoom <= 0) return 1;
-  return Math.max(1, Math.min(2.6, refZoom / zoom));
+  // Only a slight boost when zoomed out: bigger food just made the zoomed-out
+  // arena look cluttered. MIN_FOOD_SCREEN_RADIUS keeps tiny food visible.
+  return Math.max(1, Math.min(1.25, Math.sqrt(refZoom / zoom)));
 }
 
 export function worldToScreen(cam: Camera, view: View, p: Vec, out: Vec = { x: 0, y: 0 }): Vec {
@@ -103,11 +172,86 @@ export interface RenderOptions {
   time: number;
   playerSkin: SnakeSkin;
   mouseWorld: Vec | null;
-  quality?: "high" | "medium" | "low";
-  profile?: QualityProfile;
+  /** Decorative-effects profile (Performance mode). Never changes food, snakes or resolution. */
+  profile?: Readonly<VisualProfile>;
   /** 0..1 screen shake strength. */
   shake?: number;
   floaters?: Floater[];
+  /** Eat pops / death bursts. */
+  effects?: Effects;
+}
+
+/** Hex floor cell size (world units) and the far parallax layer's. */
+export const HEX_SIZE = 64;
+const FAR_HEX_SIZE = 190;
+const FAR_PARALLAX = 0.45;
+/** Body wave amplitude as a fraction of the radius (kept small: hits use the real body). */
+export const WAVE_AMPLITUDE = 0.12;
+/** Within this distance of the wall the edge warning shows. */
+export const EDGE_WARNING_DISTANCE = 320;
+
+/**
+ * Appends the outline of a pointy-top hex grid covering [l, r] x [t, b] to the
+ * current path. Each hex contributes three edges; neighbours supply the rest,
+ * so every edge is drawn once.
+ */
+export function traceHexGrid(
+  ctx: Pick<CanvasRenderingContext2D, "moveTo" | "lineTo">,
+  size: number,
+  l: number,
+  t: number,
+  r: number,
+  b: number,
+): number {
+  const w = Math.sqrt(3) * size;
+  const rowH = size * 1.5;
+  const row0 = Math.floor(t / rowH) - 1;
+  const row1 = Math.ceil(b / rowH) + 1;
+  const col0 = Math.floor(l / w) - 1;
+  const col1 = Math.ceil(r / w) + 1;
+  let cells = 0;
+  for (let row = row0; row <= row1; row++) {
+    const cy = row * rowH;
+    const off = row & 1 ? w / 2 : 0;
+    for (let col = col0; col <= col1; col++) {
+      const cx = col * w + off;
+      // top vertex -> upper-right -> lower-right -> bottom
+      ctx.moveTo(cx, cy - size);
+      ctx.lineTo(cx + w / 2, cy - size / 2);
+      ctx.lineTo(cx + w / 2, cy + size / 2);
+      ctx.lineTo(cx, cy + size);
+      cells++;
+    }
+  }
+  return cells;
+}
+
+/**
+ * Render-only copy of a (downsampled) body with a gentle travelling wave
+ * perpendicular to the body. Zero at the head (eyes stay steady) and tapering
+ * towards the tail.
+ */
+export function wavyBody(points: readonly Vec[], radius: number, time: number, out: Vec[]): Vec[] {
+  const n = points.length;
+  out.length = 0;
+  const amp = radius * WAVE_AMPLITUDE;
+  for (let i = 0; i < n; i++) {
+    const p = wavePool[i] ?? (wavePool[i] = { x: 0, y: 0 });
+    const cur = points[i]!;
+    const prev = points[Math.max(0, i - 1)]!;
+    const next = points[Math.min(n - 1, i + 1)]!;
+    let dx = prev.x - next.x;
+    let dy = prev.y - next.y;
+    const len = Math.hypot(dx, dy) || 1;
+    dx /= len;
+    dy /= len;
+    const ramp = Math.min(1, i / 6) * (1 - (i / n) * 0.5);
+    const off = Math.sin(i * 0.55 - time * 0.006) * amp * ramp;
+    p.x = cur.x - dy * off;
+    p.y = cur.y + dx * off;
+    out.push(p);
+  }
+  return out;
 }
 
 export interface Floater {
@@ -126,7 +270,7 @@ export function renderGame(
 ) {
   const { w, h } = view;
   const R = state.worldRadius;
-  const profile = opts.profile ?? QUALITY_PRESETS[opts.quality ?? "high"];
+  const profile = opts.profile ?? VISUAL_PROFILE;
   ctx.fillStyle = "#03040a";
   ctx.fillRect(0, 0, w, h);
 
@@ -153,32 +297,38 @@ export function renderGame(
   ctx.fillStyle = getArenaGradients(ctx, R).floor;
   ctx.fill();
   ctx.clip();
-  ctx.strokeStyle = "rgba(34,228,255,0.055)";
-  ctx.lineWidth = 1 / cam.zoom;
-  const step = 80;
-  ctx.beginPath();
-  for (let x = Math.floor(left / step) * step; x < right; x += step) {
-    ctx.moveTo(x, top);
-    ctx.lineTo(x, bottom);
+  // Far hex layer: moves at FAR_PARALLAX of the camera speed, so the floor
+  // reads as having depth.
+  {
+    const k = 1 - FAR_PARALLAX;
+    ctx.save();
+    ctx.translate(cam.x * k, cam.y * k);
+    ctx.strokeStyle = "rgba(120,90,255,0.07)";
+    ctx.lineWidth = 2 / cam.zoom;
+    ctx.beginPath();
+    traceHexGrid(
+      ctx,
+      FAR_HEX_SIZE,
+      left - cam.x * k,
+      top - cam.y * k,
+      right - cam.x * k,
+      bottom - cam.y * k,
+    );
+    ctx.stroke();
+    ctx.restore();
   }
-  for (let y = Math.floor(top / step) * step; y < bottom; y += step) {
-    ctx.moveTo(left, y);
-    ctx.lineTo(right, y);
+  // Near hex floor (world-locked). Skipped when cells would be smaller than ~10 px.
+  if (HEX_SIZE * cam.zoom > 10) {
+    ctx.strokeStyle = "rgba(34,228,255,0.075)";
+    ctx.lineWidth = 1.2 / cam.zoom;
+    ctx.beginPath();
+    traceHexGrid(ctx, HEX_SIZE, left, top, right, bottom);
+    ctx.stroke();
   }
-  ctx.stroke();
-  if (profile.nebula) {
-    ctx.fillStyle = "rgba(255,255,255,0.16)";
-    for (let x = Math.floor(left / 120) * 120; x < right; x += 120)
-      for (let y = Math.floor(top / 120) * 120; y < bottom; y += 120) {
-        ctx.beginPath();
-        ctx.arc(x + 40, y + 24, 1, 0, Math.PI * 2);
-        ctx.fill();
-      }
-  }
-  if (profile.ambientDust) {
+  {
     ctx.fillStyle = "rgba(130,210,255,0.2)";
-    const parallax = profile.parallax ? 0.18 : 0;
-    for (let i = 0; i < Math.min(24, profile.maxParticles); i++) {
+    const parallax = 0.18;
+    for (let i = 0; i < profile.ambientParticles; i++) {
       const x = cam.x * parallax + cam.x + (((i * 127) % view.w) - view.w / 2) / cam.zoom;
       const y = cam.y * parallax + cam.y + (((i * 83) % view.h) - view.h / 2) / cam.zoom;
       ctx.beginPath();
@@ -194,63 +344,52 @@ export function renderGame(
   ctx.beginPath();
   ctx.arc(0, 0, R, 0, Math.PI * 2);
   ctx.fill();
-  ctx.strokeStyle = "rgba(255,43,214,0.8)";
-  ctx.lineWidth = 5;
-  ctx.setLineDash([18, 14]);
-  ctx.lineDashOffset = -opts.time * 0.025;
+  // Red glowing wall: wide soft halo + bright core, gently pulsing.
+  const pulse = 0.75 + 0.25 * Math.sin(opts.time * 0.004);
   ctx.beginPath();
   ctx.arc(0, 0, R, 0, Math.PI * 2);
+  ctx.strokeStyle = `rgba(255,40,70,${0.18 * pulse})`;
+  ctx.lineWidth = Math.max(28, 18 / cam.zoom);
   ctx.stroke();
-  ctx.setLineDash([]);
+  ctx.strokeStyle = `rgba(255,60,90,${0.4 * pulse})`;
+  ctx.lineWidth = Math.max(12, 8 / cam.zoom);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,190,200,0.95)";
+  ctx.lineWidth = Math.max(3, 2 / cam.zoom);
+  ctx.stroke();
   ctx.restore();
 
-  // Orbs (cached glow sprites, culled to the viewport)
+  // Food: EVERY orb in the viewport (+ margin) is drawn, above the floor and
+  // below all snakes. Culling uses the spatial orb index (only on-screen grid
+  // cells are visited); sprites are cached per hue and blitted additively.
+  const t = opts.time;
+  const orbScale = orbScreenScale(cam.zoom, cam.baseZoom);
+  const margin = Math.max(MAX_ORB_RADIUS * 4, 40 / cam.zoom);
+  collectVisibleOrbs(
+    state,
+    left - margin,
+    top - margin,
+    right + margin,
+    bottom + margin,
+    visibleNormalOrbs,
+    visibleDeathOrbs,
+  );
   ctx.save();
   ctx.globalCompositeOperation = "lighter";
-  const t = opts.time;
-  const low = !profile.glow;
-  const orbScale = orbScreenScale(cam.zoom, cam.baseZoom);
+  const minCore = MIN_FOOD_SCREEN_RADIUS / cam.zoom;
+  for (let i = 0; i < visibleNormalOrbs.length; i++) {
+    const o = visibleNormalOrbs[i]!;
+    const pulse = 0.88 + 0.12 * Math.sin(t / 280 + o.id);
+    const grow = orbPopIn(o, state.tick);
+    const core = Math.max(minCore, o.r * orbScale) * pulse * grow;
+    const s = core * 5.2;
+    ctx.drawImage(orbSprite(o.hue), o.x - s / 2, o.y - s / 2, s, s);
+  }
+  for (let i = 0; i < visibleDeathOrbs.length; i++)
+    drawDeathOrb(ctx, visibleDeathOrbs[i]!, state.tick, t, false, orbScale, cam.zoom);
+  ctx.restore();
   visibleNormalOrbs.length = 0;
   visibleDeathOrbs.length = 0;
-  for (let i = 0; i < state.orbs.length; i++) {
-    const o = state.orbs[i]!;
-    if (o.kind === "death") {
-      const cullMargin = Math.max(o.r * 4, 22 / cam.zoom);
-      if (
-        o.x >= left - cullMargin &&
-        o.x <= right + cullMargin &&
-        o.y >= top - cullMargin &&
-        o.y <= bottom + cullMargin
-      ) {
-        visibleDeathOrbs.push(o);
-      }
-    } else if (
-      visibleNormalOrbs.length < profile.maxParticles &&
-      o.x >= left - 20 &&
-      o.x <= right + 20 &&
-      o.y >= top - 20 &&
-      o.y <= bottom + 20
-    ) {
-      visibleNormalOrbs.push(o);
-    }
-  }
-  // Death drops must not eat the ordinary-food budget, or food vanishes after every kill.
-  const normalBudget = profile.maxParticles;
-  for (let i = 0; i < Math.min(normalBudget, visibleNormalOrbs.length); i++) {
-    const o = visibleNormalOrbs[i]!;
-    const pulse = profile.foodTwinkle ? 0.85 + 0.15 * Math.sin(t / 300 + o.id) : 1;
-    if (low) {
-      ctx.fillStyle = `hsl(${o.hue} 100% 66%)`;
-      ctx.beginPath();
-      ctx.arc(o.x, o.y, o.r * orbScale * pulse, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      const s = o.r * 5.2 * orbScale * pulse;
-      ctx.drawImage(orbSprite(o.hue), o.x - s / 2, o.y - s / 2, s, s);
-    }
-  }
-  visibleNormalOrbs.length = 0;
-  ctx.restore();
 
   // Snakes (player last so it's on top).
   orderedSnakes.length = 0;
@@ -279,54 +418,23 @@ export function renderGame(
       continue;
     // Reuse the module-level ptsBuffer instead of allocating a new Vec[] each frame.
     ptsBuffer.length = 0;
-    const pointStep = Math.max(2, Math.round(2 / profile.trailLength));
-    for (let i = 0; i < s.body.length; i += pointStep) ptsBuffer.push(s.body[i]!);
+    for (let i = 0; i < s.body.length; i += 2) ptsBuffer.push(s.body[i]!);
     const sk = s.isPlayer ? opts.playerSkin : botSkin(s);
-    let variants = snakeVariants.get(sk);
-    if (!variants) {
-      variants = {
-        low: {
-          ...sk,
-          pattern: "solid",
-          eyes: { ...sk.eyes, shape: "round" },
-          glow: 0,
-          sparkle: false,
-          shading: "flat",
-        },
-        medium: { ...sk, glow: sk.glow * 0.5 },
-        simplified: {
-          ...sk,
-          pattern: "solid",
-          eyes: { ...sk.eyes, shape: "round" },
-          sparkle: false,
-          shading: "flat",
-        },
-      };
-      snakeVariants.set(sk, variants);
-    }
-    const fullSnakeDetail = profile.snakeScales && profile.snakeShine && profile.eyeDetail;
-    const renderSkin = low
-      ? variants.low
-      : !fullSnakeDetail
-        ? variants.simplified
-        : profile.shadows
-          ? sk
-          : variants.medium;
     snakeDrawOptions.radius = r;
     snakeDrawOptions.time = t;
-    snakeDrawOptions.lookAt = s.isPlayer ? opts.mouseWorld : null;
+    // Eyes look where the snake is going (movement direction).
+    snakeDrawOptions.lookAt = null;
     snakeDrawOptions.boosting = s.boosting;
-    snakeDrawOptions.glow = profile.glow;
-    drawSnake(ctx, renderSkin, ptsBuffer, snakeDrawOptions);
+    snakeDrawOptions.glow = true;
+    snakeDrawOptions.particles = profile.boostParticles;
+    // Spawn shield: blink while the snake can't be killed / kill.
+    const shielded = isShielded(s, state.tick);
+    if (shielded) ctx.globalAlpha = 0.45 + 0.35 * (0.5 + 0.5 * Math.sin(t * 0.025));
+    drawSnake(ctx, sk, wavyBody(ptsBuffer, r, t + s.id * 97, wavedBuffer), snakeDrawOptions);
+    if (shielded) ctx.globalAlpha = 1;
   }
 
-  // Keep the full death drop visible even where it overlaps a living snake.
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-  for (let i = 0; i < visibleDeathOrbs.length; i++)
-    drawDeathOrb(ctx, visibleDeathOrbs[i]!, state.tick, t, low, orbScale, cam.zoom);
-  ctx.restore();
-  visibleDeathOrbs.length = 0;
+  if (opts.effects) drawEffects(ctx, opts.effects, t, cam.zoom);
 
   if (boostingPlayer) {
     const head = boostingPlayer.body[0]!;
@@ -348,73 +456,79 @@ export function renderGame(
 
   // Names
   ctx.textAlign = "center";
-  ctx.font = `600 ${Math.round(13 / Math.max(cam.zoom, 0.6))}px 'Chakra Petch', sans-serif`;
+  ctx.font = `600 ${Math.round(13 / cam.zoom)}px 'Chakra Petch', sans-serif`;
   for (const s of ordered) {
     const hd = s.body[0]!;
     if (hd.x < left || hd.x > right || hd.y < top || hd.y > bottom) continue;
     const label = s.name;
-    if (profile.nameTagDetail) {
-      const width = ctx.measureText(label).width + 12 / Math.max(cam.zoom, 0.6);
+    {
+      const width = ctx.measureText(label).width + 12 / cam.zoom;
       ctx.fillStyle = "rgba(3,6,16,0.72)";
       ctx.fillRect(
         hd.x - width / 2,
-        hd.y - snakeRadius(s.length) - 25 / Math.max(cam.zoom, 0.6),
+        hd.y - snakeRadius(s.length) - 25 / cam.zoom,
         width,
-        18 / Math.max(cam.zoom, 0.6),
+        18 / cam.zoom,
       );
     }
     ctx.fillStyle = s.isPlayer ? "rgba(255,255,255,0.98)" : "rgba(220,230,255,0.82)";
     ctx.strokeStyle = "rgba(0,0,0,0.9)";
-    ctx.lineWidth = 2 / Math.max(cam.zoom, 0.6);
-    ctx.strokeText(label, hd.x, hd.y - snakeRadius(s.length) - 12);
-    ctx.fillText(label, hd.x, hd.y - snakeRadius(s.length) - 12);
+    ctx.lineWidth = 2 / cam.zoom;
+    ctx.strokeText(label, hd.x, hd.y - snakeRadius(s.length) - 12 / cam.zoom);
+    ctx.fillText(label, hd.x, hd.y - snakeRadius(s.length) - 12 / cam.zoom);
   }
 
   // Floating "+N" text
   if (opts.floaters?.length) {
-    ctx.font = `700 ${Math.round(16 / Math.max(cam.zoom, 0.6))}px 'Audiowide', sans-serif`;
+    ctx.font = `700 ${Math.round(16 / cam.zoom)}px 'Audiowide', sans-serif`;
     for (const f of opts.floaters) {
       const age = (t - f.born) / 800;
       if (age < 0 || age > 1) continue;
       if (f.x < left - 60 || f.x > right + 60 || f.y < top - 60 || f.y > bottom + 60) continue;
       ctx.globalAlpha = 1 - age;
       ctx.fillStyle = "#9dff3a";
-      if (profile.glow) {
-        ctx.drawImage(orbSprite(110), f.x - 12, f.y - age * 40 - 12, 24, 24);
-      }
-      ctx.fillText(f.text, f.x, f.y - age * 40);
+      const k = 1 / cam.zoom; // floaters keep the same on-screen size at any zoom
+      ctx.drawImage(orbSprite(110), f.x - 12 * k, f.y - (age * 40 + 12) * k, 24 * k, 24 * k);
+      ctx.fillText(f.text, f.x, f.y - age * 40 * k);
     }
     ctx.globalAlpha = 1;
   }
   ctx.restore();
 
-  if (profile.glow && opts.quality !== "low" && cam.zoom < cam.baseZoom * 0.8) {
+  if (cam.zoom < cam.baseZoom * 0.8) {
     drawDeathOrbIndicators(ctx, state, cam, view);
   }
 
   const player = findPlayerSnake(state);
-  if (profile.vignette && player?.alive) {
+  if (player?.alive) {
     const distance = R - Math.hypot(player.body[0]!.x, player.body[0]!.y);
-    if (distance < 250) {
-      const dangerAlpha = Math.min(0.24, (250 - distance) / 850);
+    if (distance < EDGE_WARNING_DISTANCE) {
+      const strength = Math.min(1, (EDGE_WARNING_DISTANCE - distance) / EDGE_WARNING_DISTANCE);
+      const blink = 0.7 + 0.3 * Math.sin(opts.time * 0.012);
       ctx.fillStyle = getVignetteGradient(ctx, w, h);
-      ctx.globalAlpha = dangerAlpha / 0.24;
+      ctx.globalAlpha = Math.min(1, strength * 1.4) * blink;
       ctx.fillRect(0, 0, w, h);
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = "#ff789c";
-      ctx.font = "700 12px 'Chakra Petch', sans-serif";
+      ctx.globalAlpha = 0.6 + 0.4 * strength;
+      ctx.fillStyle = "#ff5a6e";
+      ctx.font = "700 14px 'Audiowide', sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("DANGER ZONE", w / 2, h - 24);
+      ctx.fillText("⚠ ARENA EDGE", w / 2, h * 0.2);
+      ctx.globalAlpha = 1;
     }
   }
 
-  if (opts.time - minimapCache.updatedAt >= profile.minimapIntervalMs) {
+  if (
+    opts.time - minimapCache.updatedAt >= MINIMAP_INTERVAL_MS ||
+    opts.time < minimapCache.updatedAt
+  ) {
     updateMinimapCache(state, cam, view);
     minimapCache.updatedAt = opts.time;
   }
   if (minimapCache.canvas) ctx.drawImage(minimapCache.canvas, 0, 0, w, h);
   else drawMinimap(ctx, state, cam, view);
 }
+
+const MINIMAP_INTERVAL_MS = 50;
 
 interface ArenaGradients {
   radius: number;
@@ -437,7 +551,7 @@ function getArenaGradients(ctx: CanvasRenderingContext2D, radius: number): Arena
   const danger = ctx.createRadialGradient(0, 0, Math.max(0, radius - 300), 0, 0, radius);
   danger.addColorStop(0, "rgba(255,30,110,0)");
   danger.addColorStop(0.86, "rgba(255,30,110,0)");
-  danger.addColorStop(1, "rgba(255,30,110,0.28)");
+  danger.addColorStop(1, "rgba(255,30,60,0.32)");
   const gradients = { radius, floor, danger };
   arenaGradientCache.set(ctx, gradients);
   return gradients;
@@ -455,7 +569,7 @@ function getVignetteGradient(ctx: CanvasRenderingContext2D, width: number, heigh
     Math.max(width, height) * 0.72,
   );
   gradient.addColorStop(0.65, "rgba(255,24,90,0)");
-  gradient.addColorStop(1, "rgba(255,24,90,0.24)");
+  gradient.addColorStop(1, "rgba(255,24,60,0.34)");
   vignetteCache.set(ctx, { width, height, gradient });
   return gradient;
 }
@@ -482,8 +596,8 @@ function updateMinimapCache(state: GameState, cam: Camera, view: View) {
 
 export function clearRenderCaches() {
   clearDrawSnakeCaches();
-  for (const canvas of orbSpriteCache.values()) canvas.width = canvas.height = 1;
-  orbSpriteCache.clear();
+  for (const canvas of orbSpriteCache) if (canvas) canvas.width = canvas.height = 1;
+  orbSpriteCache.length = 0;
   botSkinCache.clear();
   arenaGradientCache = new WeakMap();
   vignetteCache = new WeakMap();
@@ -678,31 +792,45 @@ function drawDeathOrbIndicators(
 }
 
 // Pre-rendered orb glow sprites, one per quantized hue, so we blit instead of
-// drawing radial gradients for every orb every frame.
-const orbSpriteCache = new Map<number, HTMLCanvasElement>();
-function orbSprite(hue: number): HTMLCanvasElement {
-  const key = (((Math.round(hue / 12) * 12) % 360) + 360) % 360;
-  let c = orbSpriteCache.get(key);
+// drawing radial gradients for every orb every frame. Hues are quantized to
+// ORB_SPRITE_HUES steps and ALL of them stay cached (30 x 64x64 = ~0.5 MB): the
+// old 24-entry cache was smaller than the 30 hues in play, so every frame
+// evicted and rebuilt sprites (new canvas + gradient) - a big hidden cost.
+export const ORB_SPRITE_HUES = 30;
+const ORB_HUE_STEP = 360 / ORB_SPRITE_HUES;
+const orbSpriteCache: (HTMLCanvasElement | undefined)[] = [];
+let orbSpritesBuilt = 0;
+
+export function orbSpriteKey(hue: number): number {
+  const k = Math.round(hue / ORB_HUE_STEP) % ORB_SPRITE_HUES;
+  return k < 0 ? k + ORB_SPRITE_HUES : k;
+}
+
+/** How many sprites have been created so far (tests: must never exceed ORB_SPRITE_HUES). */
+export function orbSpriteBuildCount(): number {
+  return orbSpritesBuilt;
+}
+
+export function orbSprite(hue: number): HTMLCanvasElement {
+  const k = orbSpriteKey(hue);
+  let c = orbSpriteCache[k];
   if (!c) {
+    const h = k * ORB_HUE_STEP;
     c = document.createElement("canvas");
     c.width = c.height = 64;
-    const g = c.getContext("2d")!;
-    const grad = g.createRadialGradient(32, 32, 1, 32, 32, 32);
-    grad.addColorStop(0, `hsla(${key} 100% 72% / 1)`);
-    grad.addColorStop(0.3, `hsl(${key} 100% 66%)`);
-    grad.addColorStop(0.45, `hsla(${key} 100% 60% / 0.35)`);
-    grad.addColorStop(1, `hsla(${key} 100% 60% / 0)`);
-    g.fillStyle = grad;
-    g.fillRect(0, 0, 64, 64);
-    if (orbSpriteCache.size >= 24) {
-      const oldest = orbSpriteCache.keys().next().value;
-      if (oldest !== undefined) {
-        const old = orbSpriteCache.get(oldest);
-        if (old) old.width = old.height = 1;
-        orbSpriteCache.delete(oldest);
-      }
+    const g = c.getContext("2d");
+    if (g) {
+      const grad = g.createRadialGradient(32, 32, 1, 32, 32, 32);
+      grad.addColorStop(0, `hsla(${h} 100% 92% / 1)`);
+      grad.addColorStop(0.18, `hsl(${h} 100% 72%)`);
+      grad.addColorStop(0.3, `hsl(${h} 100% 62%)`);
+      grad.addColorStop(0.46, `hsla(${h} 100% 60% / 0.34)`);
+      grad.addColorStop(1, `hsla(${h} 100% 60% / 0)`);
+      g.fillStyle = grad;
+      g.fillRect(0, 0, 64, 64);
     }
-    orbSpriteCache.set(key, c);
+    orbSpriteCache[k] = c;
+    orbSpritesBuilt++;
   }
   return c;
 }
@@ -714,7 +842,7 @@ function drawMinimap(ctx: CanvasRenderingContext2D, state: GameState, cam: Camer
   const k = size / 2 / state.worldRadius;
   ctx.save();
   ctx.fillStyle = "rgba(10,14,32,0.7)";
-  ctx.strokeStyle = "rgba(255,43,214,0.6)";
+  ctx.strokeStyle = "rgba(255,60,90,0.75)"; // red rim = the arena wall
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.arc(cx, cy, size / 2, 0, Math.PI * 2);
@@ -734,13 +862,14 @@ function drawMinimap(ctx: CanvasRenderingContext2D, state: GameState, cam: Camer
   for (const s of state.snakes) {
     if (!s.alive) continue;
     const hd = s.body[0]!;
-    if (!s.isPlayer && mh && Math.hypot(hd.x - mh.x, hd.y - mh.y) > 1600) continue;
-    ctx.fillStyle = s.isPlayer ? "#ffffff" : `hsl(${s.hue} 90% 60%)`;
+    const mine = s.id === state.playerId;
+    if (!mine && mh && Math.hypot(hd.x - mh.x, hd.y - mh.y) > 1600) continue;
+    ctx.fillStyle = mine ? "#ffffff" : `hsl(${s.hue} 90% 60%)`;
     ctx.beginPath();
     ctx.arc(
       cx + hd.x * k,
       cy + hd.y * k,
-      s.isPlayer ? 3.5 : 1.8 + Math.min(3, s.length / 150),
+      mine ? 3.5 : 1.8 + Math.min(3, s.length / 150),
       0,
       Math.PI * 2,
     );

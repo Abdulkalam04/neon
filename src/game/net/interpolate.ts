@@ -53,21 +53,35 @@ function createScratch(): InterpolationScratch {
       playerId: 0,
       events: [],
       respawnAt: [],
+      botTarget: 0,
       nextId: 0,
     },
   };
 }
 
-/** Reuses its renderer state and point buffers for each supplied snapshot buffer. */
-export function interpolate(buffer: TimedSnapshot[], renderTime: number): GameState | null {
+/**
+ * Renders other snakes slightly in the past, between the two snapshots around
+ * `renderTime`. If snapshots run late, it extrapolates forward along each
+ * point's recent velocity for at most `maxExtrapolateMs` (instead of freezing),
+ * then holds. Reuses its renderer state and point buffers per snapshot buffer.
+ */
+export function interpolate(
+  buffer: TimedSnapshot[],
+  renderTime: number,
+  maxExtrapolateMs = 0,
+): GameState | null {
   if (buffer.length === 0) return null;
-  let a = buffer[0]!;
+  let a = buffer.length > 1 ? buffer[buffer.length - 2]! : buffer[0]!;
   let b = buffer[buffer.length - 1]!;
-  for (let i = 0; i < buffer.length - 1; i++) {
-    if (buffer[i]!.at <= renderTime && buffer[i + 1]!.at >= renderTime) {
-      a = buffer[i]!;
-      b = buffer[i + 1]!;
-      break;
+  if (renderTime <= buffer[0]!.at) {
+    a = b = buffer[0]!;
+  } else {
+    for (let i = 0; i < buffer.length - 1; i++) {
+      if (buffer[i]!.at <= renderTime && buffer[i + 1]!.at >= renderTime) {
+        a = buffer[i]!;
+        b = buffer[i + 1]!;
+        break;
+      }
     }
   }
   let scratch = scratchByBuffer.get(buffer);
@@ -77,7 +91,8 @@ export function interpolate(buffer: TimedSnapshot[], renderTime: number): GameSt
   }
 
   const span = b.at - a.at;
-  const t = span > 0 ? Math.max(0, Math.min(1, (renderTime - a.at) / span)) : 1;
+  const maxT = span > 0 ? 1 + Math.max(0, maxExtrapolateMs) / span : 1;
+  const t = span > 0 ? Math.max(0, Math.min(maxT, (renderTime - a.at) / span)) : 1;
   const previous = a.snap.snakes;
   const current = b.snap.snakes;
   const snakes = scratch.snakes;
@@ -104,7 +119,7 @@ export function interpolate(buffer: TimedSnapshot[], renderTime: number): GameSt
     target.skinIndex = source.skinIndex;
     target.alive = source.alive;
     target.angle = prior ? lerpAngle(prior.angle, source.angle, t) : source.angle;
-    target.length = prior ? lerp(prior.length, source.length, t) : source.length;
+    target.length = prior ? lerp(prior.length, source.length, Math.min(1, t)) : source.length;
     target.growth = 0;
     target.boosting = source.boosting;
     target.boostAcc = 0;

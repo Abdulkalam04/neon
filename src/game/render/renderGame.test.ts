@@ -6,11 +6,11 @@ describe("orb rendering scale", () => {
   it("keeps starting zoom unchanged and compensates larger zoom-outs up to the cap", () => {
     expect(orbScreenScale(1)).toBe(1);
     expect(orbScreenScale(0.5)).toBeGreaterThan(1);
-    expect(orbScreenScale(0.2)).toBe(2.6);
+    expect(orbScreenScale(0.2)).toBe(1.25); // capped: no giant food when zoomed out
   });
 
   it("uses the current screen's base zoom as the reference", () => {
-    expect(orbScreenScale(0.6, 0.9)).toBe(1.5);
+    expect(orbScreenScale(0.6, 0.9)).toBeCloseTo(Math.sqrt(1.5), 6);
     expect(orbScreenScale(0.9, 0.9)).toBe(1);
   });
 });
@@ -33,10 +33,10 @@ describe("death orb lifetime", () => {
       difficulty: "easy",
       seed: 19,
       noPlayer: true,
-      minTotalSnakes: 1,
+      bots: 1,
     });
     const bot = state.snakes[0]!;
-    state.minTotalSnakes = 0;
+    state.botTarget = 0;
     state.orbs = [];
     bot.angle = 0;
     bot.ai!.targetAngle = 0;

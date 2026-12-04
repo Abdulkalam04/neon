@@ -450,6 +450,15 @@
   height: 100dvh;
   min-height: 100svh;
 }
+/* The arena canvas always fills the whole screen (under notches too); HUD
+   elements use the inset-safe-* helpers to stay clear of safe areas. */
+.game-screen > canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
 
 .pause-overlay {
   z-index: 50;
@@ -581,29 +590,20 @@
   transition-duration: 0.01ms !important;
 }
 
-.game-screen[data-quality="tier-0"] .glass,
-.game-screen[data-quality="tier-1"] .glass,
-.game-screen[data-quality="low"] .glass {
-  background: rgb(3 8 22 / 96%);
+/* Performance mode (opt-in only): drop UI shadows and backdrop blur. The game
+   canvas itself keeps full resolution, food and snake rendering. */
+.game-screen[data-performance="on"] .glass {
+  background: rgb(3 8 22 / 94%);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.game-screen[data-performance="on"] .neon-btn {
   box-shadow: none;
 }
-
-.game-screen[data-quality="tier-0"] .neon-btn,
-.game-screen[data-quality="tier-1"] .neon-btn,
-.game-screen[data-quality="low"] .neon-btn {
-  box-shadow: none;
-}
-.game-screen[data-quality="tier-0"] .neon-btn[aria-pressed="true"],
-.game-screen[data-quality="tier-1"] .neon-btn[aria-pressed="true"],
-.game-screen[data-quality="low"] .neon-btn[aria-pressed="true"] {
+.game-screen[data-performance="on"] .neon-btn[aria-pressed="true"] {
   outline: 2px solid var(--glow);
   outline-offset: 2px;
-}
-
-.game-screen[data-quality="tier-0"] .boost-control,
-.game-screen[data-quality="tier-1"] .boost-control,
-.game-screen[data-quality="low"] .boost-control {
-  background: rgb(25 13 35 / 94%);
 }
 
 @media (orientation: landscape) and (max-height: 600px) {
@@ -658,4 +658,211 @@
     flex: none;
     margin-right: 0;
   }
+}
+
+/* Rooms ---------------------------------------------------------------- */
+.room-badge {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.35rem 0.5rem 0.35rem 0.9rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklab, var(--neon-cyan) 40%, transparent);
+  background: color-mix(in oklab, var(--background) 72%, transparent);
+  backdrop-filter: blur(8px);
+}
+.lobby-card {
+  border-radius: 1rem;
+  border: 1px solid color-mix(in oklab, var(--neon-cyan) 22%, transparent);
+  background: color-mix(in oklab, var(--background) 70%, transparent);
+  padding: 1rem;
+}
+.lobby-card-title {
+  font-family: var(--font-display, inherit);
+  font-size: 1.05rem;
+  margin-bottom: 0.75rem;
+}
+.difficulty-chip {
+  display: flex;
+  min-height: 3.5rem;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.15rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border);
+  background: color-mix(in oklab, var(--background) 80%, transparent);
+  padding: 0.5rem;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s,
+    transform 0.1s;
+}
+.difficulty-chip:active {
+  transform: scale(0.97);
+}
+.difficulty-chip.is-active {
+  border-color: var(--neon-magenta);
+  box-shadow: 0 0 14px color-mix(in oklab, var(--neon-magenta) 45%, transparent);
+}
+.difficulty-chip:focus-visible,
+.room-code-input:focus-visible {
+  outline: 2px solid var(--neon-cyan);
+  outline-offset: 2px;
+}
+.room-code-input {
+  border-radius: 0.75rem;
+  border: 1px solid var(--input);
+  background: color-mix(in oklab, var(--background) 70%, transparent);
+  padding: 0 1rem;
+  text-align: center;
+  font-family: var(--font-display, inherit);
+  font-size: 1.5rem;
+  letter-spacing: 0.35em;
+  text-transform: uppercase;
+}
+
+/* Kill feed ------------------------------------------------------------ */
+.kill-feed-item {
+  display: flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 0.4rem;
+  border-radius: 0.5rem;
+  background: color-mix(in oklab, var(--background) 70%, transparent);
+  padding: 0.15rem 0.55rem;
+  font-size: 0.75rem;
+  color: var(--foreground);
+  animation: kill-feed-in 220ms ease-out;
+}
+.kill-feed-item.is-mine {
+  border: 1px solid color-mix(in oklab, var(--neon-lime) 55%, transparent);
+  color: var(--neon-lime);
+}
+@keyframes kill-feed-in {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kill-feed-item {
+    animation: none;
+  }
+}
+
+/* Home ----------------------------------------------------------------- */
+.home-big-button {
+  min-height: clamp(4.25rem, 9vh, 5.5rem);
+  font-size: clamp(1.35rem, 2.4vw, 1.9rem);
+  letter-spacing: 0.12em;
+}
+.home-big-sub {
+  margin-top: 0.2rem;
+  font-family: "Chakra Petch", system-ui, sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: color-mix(in oklab, var(--foreground) 88%, transparent);
+}
+.home-skin-card {
+  min-height: 4rem;
+}
+.home-skin-preview {
+  display: block;
+  width: 3rem;
+  height: 3.6rem;
+  flex: none;
+  overflow: hidden;
+  border-radius: 0.6rem;
+  background: rgb(3 8 22 / 70%);
+  pointer-events: none;
+}
+.home-title-line {
+  display: inline-block;
+  background: linear-gradient(
+    100deg,
+    var(--neon-cyan) 0%,
+    var(--neon-magenta) 40%,
+    var(--neon-lime) 60%,
+    var(--neon-cyan) 100%
+  );
+  background-size: 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 18px color-mix(in oklab, var(--neon-cyan) 45%, transparent));
+  animation:
+    title-in 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both,
+    title-sheen 7s linear 700ms infinite;
+}
+.home-title-line-2 {
+  animation-delay: 120ms, 820ms;
+}
+@keyframes title-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) skewX(-6deg);
+    letter-spacing: 0.25em;
+  }
+}
+@keyframes title-sheen {
+  to {
+    background-position: -250% 0;
+  }
+}
+.home-actions > a {
+  animation: float-in 520ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.home-actions > a:nth-child(2) {
+  animation-delay: 70ms;
+}
+.home-actions > a:nth-child(3) {
+  animation-delay: 140ms;
+}
+.hint-desktop {
+  display: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .hint-desktop {
+    display: inline;
+  }
+  .hint-touch {
+    display: none;
+  }
+}
+
+/* Very large screens: scale the whole UI so it stays readable at 4K. */
+@media (min-width: 2200px) {
+  html {
+    font-size: 125%;
+  }
+}
+@media (min-width: 3200px) {
+  html {
+    font-size: 160%;
+  }
+}
+/* Tiny phones (360 px): keep the big buttons and HUD from crowding. */
+@media (max-width: 380px) {
+  .home-big-button {
+    min-height: 3.75rem;
+    font-size: 1.2rem;
+  }
+  .hud-card {
+    padding: 0.35rem 0.5rem;
+  }
+}
+
+/* Reduced motion: OS setting or the in-game toggle. */
+@media (prefers-reduced-motion: reduce) {
+  .home-title-line,
+  .home-actions > a {
+    animation: none;
+  }
+}
+[data-reduce-motion="true"] .home-title-line,
+[data-reduce-motion="true"] .home-actions > a {
+  animation: none;
 }

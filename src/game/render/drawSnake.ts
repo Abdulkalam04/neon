@@ -1,5 +1,6 @@
 import { headingAt, type BackId, type HatId, type WingId } from "./accessories";
 import { getSprite } from "./spriteSkins";
+import { drawnSegmentRadius, segmentTaper } from "@/game/core/config";
 
 export { BACKS, HATS, WINGS } from "./accessories";
 export type { BackId, HatId, WingId } from "./accessories";
@@ -81,6 +82,8 @@ export interface DrawSnakeOptions {
   lookAt?: Point | null;
   boosting?: boolean;
   glow?: boolean;
+  /** Boost particle effects (Performance mode turns these off; the boost aura stays). */
+  particles?: boolean;
 }
 
 /** Color of segment i (0 = head) for the given skin. */
@@ -249,7 +252,8 @@ export function drawSnake(
   ctx.save();
 
   // Effects wrap the whole body: an aura behind it, particles in front of it.
-  if (options.boosting && glowEnabled) drawBoostBack(ctx, skin.boost, points, r, t);
+  const particles = options.particles !== false;
+  if (options.boosting && glowEnabled) drawBoostBack(ctx, skin.boost, points, r, t, particles);
 
   const sprite = n >= 2 ? getSprite(skin.sprite) : null;
   if (sprite) {
@@ -263,12 +267,19 @@ export function drawSnake(
     ctx.save();
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
+    // Dark underlay / outline, tapered in chunks so its width follows the
+    // segment circles (and therefore the collision circles) all the way down.
     ctx.strokeStyle = shade(skin.primary, 0.62);
-    ctx.lineWidth = r * 2.16;
-    ctx.beginPath();
-    ctx.moveTo(points[n - 1]!.x, points[n - 1]!.y);
-    for (let i = n - 1 - step; i >= 0; i -= step) ctx.lineTo(points[i]!.x, points[i]!.y);
-    ctx.stroke();
+    const chunk = Math.max(step * 2, Math.ceil(n / 10));
+    for (let end = n - 1; end > 0; end -= chunk) {
+      const start = Math.max(0, end - chunk);
+      ctx.lineWidth = r * 2.16 * segmentTaper((start + end) / 2, n);
+      ctx.beginPath();
+      ctx.moveTo(points[end]!.x, points[end]!.y);
+      for (let i = end - step; i > start; i -= step) ctx.lineTo(points[i]!.x, points[i]!.y);
+      ctx.lineTo(points[start]!.x, points[start]!.y);
+      ctx.stroke();
+    }
     ctx.strokeStyle = skin.primary;
     ctx.globalAlpha = 0.34;
     ctx.lineWidth = r * 0.34;
@@ -294,7 +305,7 @@ export function drawSnake(
     ctx.beginPath();
     for (let i = n - 1; i >= 0; i--) {
       const p = points[i]!;
-      const taper = r * (1 - (i / n) * 0.55) * (i === 0 ? 1.14 : 1);
+      const taper = drawnSegmentRadius(r, i, n);
       ctx.moveTo(p.x + taper, p.y);
       ctx.arc(p.x, p.y, taper, 0, Math.PI * 2);
     }
@@ -303,7 +314,7 @@ export function drawSnake(
     for (let i = sprite ? -1 : n - 1; i >= 0; i--) {
       const p = points[i]!;
       const col = i < 0 ? skin.primary : colors[i]!;
-      const taper = r * (1 - (i / n) * 0.55) * (i === 0 ? 1.14 : 1);
+      const taper = drawnSegmentRadius(r, i, n);
       let glow = skin.glow;
       if (skin.pattern === "glow-pulse")
         glow *= 0.4 + 0.6 * (0.5 + 0.5 * Math.sin(t / 220 - i * 0.45));
@@ -336,7 +347,7 @@ export function drawSnake(
       if (skin.shading === "bead") drawBead(ctx, p, taper);
     }
   }
-  if (options.boosting && glowEnabled) drawBoostFront(ctx, skin.boost, points, r, t);
+  if (options.boosting && glowEnabled && particles) drawBoostFront(ctx, skin.boost, points, r, t);
   if (skin.sparkle && glowEnabled) drawSparkles(ctx, skin, points, r, t);
   if (sprite) drawSpriteHead(ctx, sprite.head, points, r);
   else drawEyes(ctx, skin, points, r, options.lookAt ?? null, options.boosting, t);
@@ -637,6 +648,7 @@ function drawBoostBack(
   points: Point[],
   r: number,
   t: number,
+  particles = true,
 ) {
   const n = points.length;
   if (n < 2) return;
@@ -661,6 +673,7 @@ function drawBoostBack(
     drawAura(ctx, points, r * 1.15, FX_COLOR[fx], 0.2 * pulse);
   }
   ctx.restore();
+  if (!particles) return;
 
   // Trail streaming off the tail.
   const tail = points[n - 1]!,

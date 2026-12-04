@@ -2,7 +2,8 @@ import { useEffect, useRef } from "react";
 
 const COLORS = ["#22e4ff", "#ff2bd6", "#9dff3a"];
 
-export function ArenaBackground() {
+/** Drifting neon snakes and orbs behind the menus. Static when motion is reduced. */
+export function ArenaBackground({ reduceMotion = false }: { reduceMotion?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -12,8 +13,7 @@ export function ArenaBackground() {
       h = 0,
       raf = 0;
     let lastFrame = 0;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const lowPower = navigator.hardwareConcurrency <= 4;
+    const reduced = reduceMotion || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const resize = () => {
       w = canvas.clientWidth;
@@ -48,7 +48,8 @@ export function ArenaBackground() {
         raf = requestAnimationFrame(tick);
         return;
       }
-      if (lowPower && !reduced && t - lastFrame < 33) {
+      // Background only: 30 fps everywhere is plenty and identical on all devices.
+      if (t - lastFrame < 32) {
         raf = requestAnimationFrame(tick);
         return;
       }
@@ -91,14 +92,21 @@ export function ArenaBackground() {
       }
       ctx.globalAlpha = 1;
       ctx.shadowBlur = 0;
+      if (reduced) return; // one still frame, no animation
       raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
+    if (reduced) {
+      // Run the drift synchronously so the snakes are stretched out, leaving
+      // one still frame on screen.
+      for (let i = 1; i <= 60; i++) tick(i * 33);
+    } else {
+      raf = requestAnimationFrame(tick);
+    }
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", resize);
     };
-  }, []);
+  }, [reduceMotion]);
 
   return (
     <canvas ref={ref} aria-hidden className="pointer-events-none fixed inset-0 h-full w-full" />

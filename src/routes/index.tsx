@@ -1,7 +1,11 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Settings2, X } from "lucide-react";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { ArenaBackground } from "@/components/ArenaBackground";
+
+const PreviewSnake = lazy(() =>
+  import("@/components/customize/Thumbs").then((m) => ({ default: m.PreviewSnake })),
+);
 import { useGameStore } from "@/lib/store";
 import { provideTapFeedback } from "@/lib/uiFeedback";
 
@@ -42,6 +46,7 @@ function Index() {
   const setJoystickSize = useGameStore((s) => s.setJoystickSize);
   const joystickOpacity = useGameStore((s) => s.joystickOpacity);
   const setJoystickOpacity = useGameStore((s) => s.setJoystickOpacity);
+  const skin = useGameStore((s) => s.skin);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   return (
@@ -52,7 +57,7 @@ function Index() {
         provideTapFeedback(event.target, { vibrationEnabled, muted, volume })
       }
     >
-      <ArenaBackground />
+      <ArenaBackground reduceMotion={reduceMotion} />
       <button
         type="button"
         aria-label="Open settings"
@@ -67,9 +72,9 @@ function Index() {
             Snake arena · mobile
           </p>
           <h1 className="home-title text-glow font-display text-5xl leading-[0.92] sm:text-7xl">
-            NEON
+            <span className="home-title-line">NEON</span>
             <br />
-            SERPENT
+            <span className="home-title-line home-title-line-2">SERPENT</span>
           </h1>
           <p className="home-tagline mt-4 text-base tracking-widest text-foreground/90 uppercase">
             Slither. Grow. Dominate.
@@ -94,36 +99,44 @@ function Index() {
           <Link
             to="/play"
             search={{ mode: "ai" }}
-            className="neon-btn glow-lime home-play-button inline-flex min-h-16 flex-col items-center justify-center px-8 py-4 text-center font-display text-2xl"
+            className="neon-btn glow-lime home-big-button inline-flex flex-col items-center justify-center px-8 text-center font-display"
           >
-            PLAY
-            <span className="mt-1 font-sans text-xs font-semibold tracking-widest text-foreground uppercase">
-              Solo vs AI
-            </span>
+            PLAY VS AI
+            <span className="home-big-sub">Solo arena · instant</span>
           </Link>
           <Link
             to="/play"
             search={{ mode: "online" }}
-            className="neon-btn glow-cyan inline-flex min-h-12 items-center justify-center px-6 py-3 text-center font-display text-base"
+            className="neon-btn glow-cyan home-big-button inline-flex flex-col items-center justify-center px-8 text-center font-display"
           >
-            PLAY ONLINE
+            ROOMS
+            <span className="home-big-sub">Play with friends by code</span>
           </Link>
           <Link
             to="/customize"
             search={{ tab: "snakes" }}
-            className="neon-btn glow-magenta inline-flex min-h-12 items-center justify-center px-6 py-3 text-center font-display text-base"
+            className="neon-btn glow-magenta home-skin-card flex items-center gap-3 px-3 py-2 text-left"
+            aria-label="Customize your snake"
           >
-            CUSTOMIZE
+            <span className="home-skin-preview" aria-hidden>
+              <Suspense fallback={null}>
+                <PreviewSnake skin={skin} />
+              </Suspense>
+            </span>
+            <span className="flex flex-col">
+              <span className="font-display text-base">CUSTOMIZE</span>
+              <span className="text-xs text-foreground/80">Skins, colours &amp; patterns</span>
+            </span>
           </Link>
         </nav>
       </main>
 
       <footer className="home-footer relative z-10 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 px-4 pb-3 text-xs text-foreground/90">
-        <span>
-          <Kbd>Touch</Kbd> drag to steer
+        <span className="hint-touch">
+          <Kbd>Drag</Kbd> steer · <Kbd>Boost</Kbd> hold button
         </span>
-        <span>
-          <Kbd>Hold</Kbd> boost · <Kbd>Esc</Kbd> pause
+        <span className="hint-desktop">
+          <Kbd>Mouse</Kbd> steer · <Kbd>Click</Kbd>/<Kbd>Space</Kbd> boost · <Kbd>Esc</Kbd> pause
         </span>
       </footer>
       {settingsOpen && (
@@ -178,7 +191,7 @@ function Index() {
                       type="button"
                       onClick={() => setJoystickSize(s)}
                       aria-pressed={joystickSize === s}
-                      className={`min-h-9 min-w-9 rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                      className={`min-h-11 min-w-11 rounded-lg px-3 py-1 text-xs font-semibold transition ${
                         joystickSize === s
                           ? "bg-primary text-primary-foreground"
                           : "text-muted-foreground hover:text-foreground"

@@ -5,9 +5,25 @@ export interface Vec {
   y: number;
 }
 
+export type BotMode = "food" | "hunt" | "flee" | "wall" | "wander" | "escape";
+
 export interface BotBrain {
   targetAngle: number;
   boost: boolean;
+  /** What the bot decided to do on its last think (debug / tests). */
+  mode?: BotMode | undefined;
+  /** Snake currently being hunted (sticky for a while so bots commit). */
+  targetId?: number | undefined;
+  huntUntil?: number | undefined;
+  /** Anti-circling bookkeeping: heading change accumulated over a window. */
+  turnAcc?: number | undefined;
+  lastAngle?: number | undefined;
+  windowStart?: number | undefined;
+  windowX?: number | undefined;
+  windowY?: number | undefined;
+  escapeUntil?: number | undefined;
+  escapeAngle?: number | undefined;
+  wander?: number | undefined;
 }
 
 export interface Snake {
@@ -30,6 +46,8 @@ export interface Snake {
   boostAcc: number;
   kills: number;
   ai: BotBrain | null;
+  /** Tick the snake spawned at (drives the spawn-in shield). */
+  spawnTick?: number | undefined;
 }
 
 export interface Orb {
@@ -49,11 +67,18 @@ export type GameEvent =
   | {
       type: "death";
       snakeId: number;
+      /** Name of the snake that died (for the kill feed). */
+      victimName: string;
+      /** Where the head was, the victim's hue and final length (death burst, stats). */
+      x: number;
+      y: number;
+      hue: number;
+      length: number;
       killerId: number | null;
       killerName: string | null;
       isPlayer: boolean;
     }
-  | { type: "eat"; snakeId: number; x: number; y: number; value: number }
+  | { type: "eat"; snakeId: number; x: number; y: number; value: number; hue: number }
   | { type: "kill"; snakeId: number; victimId: number };
 
 export interface GameState {
@@ -69,8 +94,11 @@ export interface GameState {
   events: GameEvent[];
   /** Ticks at which a replacement bot should spawn. */
   respawnAt: number[];
-  /** Optional minimum total snakes to maintain in multiplayer arenas. */
-  minTotalSnakes?: number | undefined;
+  /**
+   * AI snakes kept alive in the arena, regardless of how many humans are in it
+   * (solo and rooms use the same per-difficulty number). Dead bots respawn.
+   */
+  botTarget: number;
 }
 
 export interface PlayerInput {

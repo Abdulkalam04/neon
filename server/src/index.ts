@@ -2,13 +2,17 @@ import { createServer } from "./server";
 
 async function main() {
   const port = parseInt(process.env["PORT"] || "3000", 10);
-  const instance = await createServer({ port });
+  // `npm run server:dev` passes --dev: accept localhost / LAN browser origins so
+  // laptops and phones on the same Wi-Fi can play without extra config.
+  const devOrigins = process.argv.includes("--dev");
+  const instance = await createServer({ port, devOrigins });
 
   console.log(
     JSON.stringify({
       event: "server_listening",
       host: instance.address,
       port: instance.port,
+      devOrigins,
     }),
   );
 

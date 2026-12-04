@@ -2,12 +2,12 @@ import http from "node:http";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_SKIN } from "../src/game/render/drawSnake";
-import type { ClientMessage, ServerMessage } from "../shared/protocol";
+import type { ClientMessage, RoomInfo, ServerMessage } from "../shared/protocol";
 import { createServer, type ServerInstance } from "./src/server";
 
 interface TestClient {
   ws: WebSocket;
-  welcome: { youId: number; worldRadius: number };
+  welcome: { youId: number; worldRadius: number; room: RoomInfo };
   snapshots: ServerMessage[];
   send: (msg: ClientMessage | string) => void;
   waitForState: (timeoutMs?: number) => Promise<Extract<ServerMessage, { t: "state" }>>;
@@ -21,7 +21,7 @@ interface TestClient {
 
 function connectClient(
   port: number,
-  joinMsg: Extract<ClientMessage, { t: "join" }>,
+  joinMsg: Extract<ClientMessage, { t: "join" | "create" }>,
   options?: { origin?: string },
 ): Promise<TestClient> {
   return new Promise((resolve, reject) => {
@@ -32,7 +32,7 @@ function connectClient(
     const snapshots: ServerMessage[] = [];
     const messageListeners: ((msg: ServerMessage) => void)[] = [];
 
-    let welcomeData: { youId: number; worldRadius: number } | null = null;
+    let welcomeData: { youId: number; worldRadius: number; room: RoomInfo } | null = null;
 
     const timeout = setTimeout(() => {
       reject(new Error("Timeout connecting test client"));
@@ -46,7 +46,7 @@ function connectClient(
       try {
         const msg = JSON.parse(raw.toString("utf-8")) as ServerMessage;
         if (msg.t === "welcome") {
-          welcomeData = { youId: msg.youId, worldRadius: msg.worldRadius };
+          welcomeData = { youId: msg.youId, worldRadius: msg.worldRadius, room: msg.room };
         } else if (msg.t === "state") {
           snapshots.push(msg);
         }
@@ -198,7 +198,6 @@ describe("authoritative multiplayer websocket server", () => {
       version: string;
       players: number;
       rooms: number;
-      region: string;
     };
 
     expect(allowed.status).toBe(200);
@@ -208,8 +207,8 @@ describe("authoritative multiplayer websocket server", () => {
       version: expect.any(String),
       players: 0,
       rooms: 0,
-      region: "singapore",
     });
+    expect(info).not.toHaveProperty("region");
 
     const rejected = await fetch(`http://127.0.0.1:${instance.port}/info`, {
       headers: { Origin: "https://attacker.example" },
@@ -246,9 +245,10 @@ describe("authoritative multiplayer websocket server", () => {
     let client: TestClient | undefined;
     try {
       client = await connectClient(limitedServer.port, {
-        t: "join",
+        t: "create",
         name: "RateTester",
         skin: DEFAULT_SKIN,
+        difficulty: "normal",
       });
       const closed = client.waitForClose();
       for (let i = 0; i < 10; i++) client.send({ t: "ping", ts: i });
@@ -269,9 +269,10 @@ describe("authoritative multiplayer websocket server", () => {
     let client: TestClient | undefined;
     try {
       client = await connectClient(limitedServer.port, {
-        t: "join",
+        t: "create",
         name: "First",
         skin: DEFAULT_SKIN,
+        difficulty: "normal",
       });
       await expect(rejectedWebSocketStatus(limitedServer.port)).resolves.toBe(429);
     } finally {
@@ -286,9 +287,10 @@ describe("authoritative multiplayer websocket server", () => {
     try {
       for (let i = 0; i < 5; i++) {
         const client = await connectClient(instance.port, {
-          t: "join",
+          t: "create",
           name: `Client_${i}`,
           skin: DEFAULT_SKIN,
+          difficulty: "normal",
         });
         clients.push(client);
       }
@@ -313,22 +315,25 @@ describe("authoritative multiplayer websocket server", () => {
     const clients: TestClient[] = [];
 
     try {
-      const roomCode = "PRIV1";
       const clientA = await connectClient(instance.port, {
-        t: "join",
+        t: "create",
         name: "Alpha",
         skin: DEFAULT_SKIN,
-        room: roomCode,
+        difficulty: "easy",
       });
       clients.push(clientA);
+      const roomCode = clientA.welcome.room.code;
+      expect(roomCode).toMatch(/^[A-Z2-9]{5}$/);
 
       const clientB = await connectClient(instance.port, {
         t: "join",
         name: "Beta",
         skin: DEFAULT_SKIN,
-        room: roomCode,
+        room: roomCode.toLowerCase(),
       });
       clients.push(clientB);
+      expect(clientB.welcome.room.code).toBe(roomCode);
+      expect(clientB.welcome.room.hostId).toBe(clientA.welcome.youId);
 
       // Wait for next snapshot on Client A that contains Client B
       const snapA = await clientA.waitForMessage(
@@ -351,20 +356,21 @@ describe("authoritative multiplayer websocket server", () => {
 
     try {
       const clientA = await connectClient(instance.port, {
-        t: "join",
+        t: "create",
         name: "RoomA_Player",
         skin: DEFAULT_SKIN,
-        room: "ROOMA",
+        difficulty: "normal",
       });
       clients.push(clientA);
 
       const clientB = await connectClient(instance.port, {
-        t: "join",
+        t: "create",
         name: "RoomB_Player",
         skin: DEFAULT_SKIN,
-        room: "ROOMB",
+        difficulty: "normal",
       });
       clients.push(clientB);
+      expect(clientA.welcome.room.code).not.toBe(clientB.welcome.room.code);
 
       // Collect several snapshots from both
       await clientA.waitForState();
@@ -392,9 +398,10 @@ describe("authoritative multiplayer websocket server", () => {
 
   it("does not crash on malformed JSON or oversized messages and responds to subsequent ping", async () => {
     const client = await connectClient(instance.port, {
-      t: "join",
+      t: "create",
       name: "RobustTester",
       skin: DEFAULT_SKIN,
+      difficulty: "normal",
     });
 
     try {
@@ -415,13 +422,13 @@ describe("authoritative multiplayer websocket server", () => {
   });
 
   it("removes a disconnected player's snake from the room state", async () => {
-    const roomCode = "ROOMD";
     const clientA = await connectClient(instance.port, {
-      t: "join",
+      t: "create",
       name: "Leaver",
       skin: DEFAULT_SKIN,
-      room: roomCode,
+      difficulty: "normal",
     });
+    const roomCode = clientA.welcome.room.code;
     const clientB = await connectClient(instance.port, {
       t: "join",
       name: "Stay",
@@ -454,6 +461,117 @@ describe("authoritative multiplayer websocket server", () => {
     } finally {
       await clientA.close();
       await clientB.close();
+    }
+  });
+
+  /** Opens a socket, sends one message and resolves with the first error/welcome reply. */
+  function firstReply(msg: ClientMessage): Promise<ServerMessage> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${instance.port}`);
+      const timeout = setTimeout(() => reject(new Error("no reply")), 4000);
+      ws.on("open", () => ws.send(JSON.stringify(msg)));
+      ws.on("message", (raw) => {
+        const m = JSON.parse(raw.toString("utf-8")) as ServerMessage;
+        if (m.t === "error" || m.t === "welcome") {
+          clearTimeout(timeout);
+          ws.close();
+          resolve(m);
+        }
+      });
+      ws.on("error", reject);
+    });
+  }
+
+  it("rejects unknown and malformed room codes with friendly error codes", async () => {
+    const missing = await firstReply({ t: "join", name: "x", skin: DEFAULT_SKIN, room: "ZZZZZ" });
+    expect(missing).toMatchObject({ t: "error", code: "ROOM_NOT_FOUND" });
+    const bad = await firstReply({ t: "join", name: "x", skin: DEFAULT_SKIN, room: "AB" });
+    expect(bad).toMatchObject({ t: "error", code: "INVALID_CODE" });
+    if (bad.t === "error") expect(bad.message.length).toBeGreaterThan(10);
+  });
+
+  it("has no public matchmaking: a join without a code is refused, not auto-assigned", async () => {
+    const reply = await firstReply({ t: "join", name: "x", skin: DEFAULT_SKIN, room: "" });
+    expect(reply).toMatchObject({ t: "error", code: "INVALID_CODE" });
+    expect(instance.roomManager.getRoomCount()).toBe(0);
+  });
+
+  it("refuses to join a full room", async () => {
+    const host = await connectClient(instance.port, {
+      t: "create",
+      name: "Host",
+      skin: DEFAULT_SKIN,
+      difficulty: "easy",
+    });
+    try {
+      const room = instance.roomManager.getRoom(host.welcome.room.code)!;
+      (room as unknown as { maxPlayers: number }).maxPlayers = 1;
+      const reply = await firstReply({
+        t: "join",
+        name: "Late",
+        skin: DEFAULT_SKIN,
+        room: room.id,
+      });
+      expect(reply).toMatchObject({ t: "error", code: "ROOM_FULL" });
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("keeps the room's AI population constant as humans join and leave", async () => {
+    const host = await connectClient(instance.port, {
+      t: "create",
+      name: "Host",
+      skin: DEFAULT_SKIN,
+      difficulty: "hard",
+    });
+    const guests: TestClient[] = [];
+    try {
+      const room = instance.roomManager.getRoom(host.welcome.room.code)!;
+      const bots = () => room.state.snakes.filter((sn) => !sn.isPlayer && sn.alive).length;
+      expect(room.difficulty).toBe("hard");
+      expect(host.welcome.room.bots).toBe(room.state.botTarget);
+      const before = bots();
+      expect(before).toBe(room.state.botTarget);
+      for (let i = 0; i < 3; i++) {
+        guests.push(
+          await connectClient(instance.port, {
+            t: "join",
+            name: `G${i}`,
+            skin: DEFAULT_SKIN,
+            room: room.id,
+          }),
+        );
+      }
+      await host.waitForState();
+      expect(bots()).toBeGreaterThanOrEqual(before - 1); // a bot may be mid-respawn
+      expect(room.state.botTarget).toBe(before);
+    } finally {
+      await Promise.all([host, ...guests].map((c) => c.close()));
+    }
+  });
+
+  it("passes host to the next player when the host disconnects", async () => {
+    const host = await connectClient(instance.port, {
+      t: "create",
+      name: "Host",
+      skin: DEFAULT_SKIN,
+      difficulty: "normal",
+    });
+    const guest = await connectClient(instance.port, {
+      t: "join",
+      name: "Guest",
+      skin: DEFAULT_SKIN,
+      room: host.welcome.room.code,
+    });
+    try {
+      await host.close();
+      const snap = await guest.waitForMessage(
+        (m) => m.t === "state" && m.room?.hostId === guest.welcome.youId,
+      );
+      expect(snap.t === "state" && snap.room?.humans).toBe(1);
+    } finally {
+      await guest.close();
     }
   });
 });

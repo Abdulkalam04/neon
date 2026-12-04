@@ -1,12 +1,58 @@
-import type { ClientMessage, ServerMessage } from "../../../shared/protocol";
+import {
+  parseServerMessage,
+  ROOM_ERROR_TEXT,
+  type ClientMessage,
+  type RoomErrorCode,
+} from "../../../shared/protocol";
 import { addAppStateListener, addNetworkStatusListener } from "@/lib/platform";
-import { reconnectDelay, validateServerUrl } from "@/lib/serverConfig";
-import type { ConnectionStatus, GameConnection, NetSnapshot, RegionId, SnakeSkin } from "./types";
+import { devRoomServerUrl, reconnectDelay, validateServerUrl } from "@/lib/serverConfig";
+import { applyOrbDelta, createOrbStore } from "./orbSync";
+import { decodeBody } from "./bodyCodec";
+import type {
+  ConnectionStatus,
+  GameConnection,
+  NetSnapshot,
+  RoomDetails,
+  RoomTarget,
+  SnakeSkin,
+  WireSnapshot,
+} from "./types";
+
+export type RoomConnectionErrorCode = RoomErrorCode | "UNREACHABLE" | "CLOSED";
+
+/** A connection failure with a code the UI can turn into a friendly message. */
+export class RoomConnectionError extends Error {
+  constructor(
+    public readonly code: RoomConnectionErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "RoomConnectionError";
+  }
+}
+
+/** Rebuilds a full snapshot (all known orbs) from a wire snapshot with an orb delta. */
+export function wireToSnapshot(
+  store: ReturnType<typeof createOrbStore>,
+  wire: WireSnapshot,
+): NetSnapshot {
+  const orbs = applyOrbDelta(store, wire.orbAdd, wire.orbRemove, wire.orbReset === true);
+  return {
+    tick: wire.tick,
+    worldRadius: wire.worldRadius,
+    youId: wire.youId,
+    snakes: wire.snakes.map(({ b, n, ...snake }) => ({ ...snake, body: decodeBody(b, n) })),
+    orbs,
+    events: wire.events,
+    leaderboard: wire.leaderboard,
+  };
+}
 
 export class WebSocketConnection implements GameConnection {
   private readonly url: string;
-  private readonly region: RegionId;
+  private roomInfo: RoomDetails | null = null;
   private ws: WebSocket | null = null;
+  private readonly orbStore = createOrbStore();
   private status: ConnectionStatus = "disconnected";
   private ping = 0;
   private stateCbs: ((s: NetSnapshot) => void)[] = [];
@@ -23,17 +69,16 @@ export class WebSocketConnection implements GameConnection {
   private removeNetworkListener: () => void = () => undefined;
   private removeAppStateListener: () => void = () => undefined;
 
-  private joinParams: { name: string; skin: SnakeSkin; roomCode?: string | undefined } | null =
-    null;
+  private joinParams: { name: string; skin: SnakeSkin; target: RoomTarget } | null = null;
+  /** Set when the server refused us (e.g. the room closed while reconnecting). */
+  public lastError: RoomConnectionError | null = null;
 
-  constructor(region: RegionId = "eu", customUrl?: string) {
-    this.region = region;
+  constructor(customUrl?: string) {
     const envUrl =
       typeof import.meta !== "undefined" && import.meta.env
         ? (import.meta.env["VITE_WS_URL"] as string | undefined)
         : undefined;
-    const url =
-      customUrl || (typeof envUrl === "string" && envUrl ? envUrl : "ws://localhost:8080");
+    const url = customUrl || (typeof envUrl === "string" && envUrl ? envUrl : devRoomServerUrl());
     this.url = validateServerUrl(url);
   }
 
@@ -45,8 +90,14 @@ export class WebSocketConnection implements GameConnection {
     return this.ping;
   }
 
-  async connect(name: string, skin: SnakeSkin, roomCode?: string | undefined): Promise<void> {
-    this.joinParams = { name, skin, roomCode };
+  public get room(): RoomDetails | null {
+    return this.roomInfo;
+  }
+
+  async connect(name: string, skin: SnakeSkin, target: RoomTarget): Promise<RoomDetails> {
+    this.joinParams = { name, skin, target };
+    this.roomInfo = null;
+    this.lastError = null;
     this.manualDisconnect = false;
     this.disposed = false;
     this.reconnectAttempts = 0;
@@ -54,9 +105,10 @@ export class WebSocketConnection implements GameConnection {
     this.installLifecycleListeners();
     this.setStatus("connecting");
 
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       this.openSocket(true, resolve, reject);
     });
+    return this.roomInfo!;
   }
 
   sendInput(angle: number | null, boost: boolean): void {
@@ -192,28 +244,37 @@ export class WebSocketConnection implements GameConnection {
       }
       this.setStatus("connected");
       if (this.joinParams) {
-        const join: ClientMessage = {
-          t: "join",
-          name: this.joinParams.name || "Player",
-          skin: this.joinParams.skin,
-          room: this.joinParams.roomCode,
-          region: this.region,
-        };
-        this.send(join);
+        const { name, skin, target } = this.joinParams;
+        // After the first welcome we always rejoin the same room by its code
+        // (reconnects must never create a second room).
+        const code = this.roomInfo?.code ?? ("join" in target ? target.join : null);
+        const msg: ClientMessage = code
+          ? { t: "join", name: name || "Player", skin, room: code }
+          : {
+              t: "create",
+              name: name || "Player",
+              skin,
+              difficulty: "create" in target ? target.create : "normal",
+            };
+        this.send(msg);
       }
       this.startPing();
     };
 
     socket.onmessage = (event: MessageEvent) => {
-      let msg: ServerMessage;
+      let parsed: unknown;
       try {
         const raw = typeof event.data === "string" ? event.data : event.data.toString();
-        msg = JSON.parse(raw);
+        parsed = JSON.parse(raw);
       } catch {
         return;
       }
+      const msg = parseServerMessage(parsed);
+      if (!msg) return;
 
       if (msg.t === "welcome") {
+        this.orbStore.byId.clear();
+        this.roomInfo = msg.room;
         this.hasConnected = true;
         this.reconnectAttempts = 0;
         if (!resolved) {
@@ -221,19 +282,32 @@ export class WebSocketConnection implements GameConnection {
           resolve?.();
         }
       } else if (msg.t === "state") {
+        if (msg.room) this.roomInfo = msg.room;
         this.hasConnected = true;
         this.reconnectAttempts = 0;
         if (!resolved) {
           resolved = true;
           resolve?.();
         }
-        this.stateCbs.forEach((cb) => cb(msg));
+        const snapshot = wireToSnapshot(this.orbStore, msg);
+        this.stateCbs.forEach((cb) => cb(snapshot));
       } else if (msg.t === "pong") {
         this.ping = Math.max(1, Math.round(performance.now() - msg.ts));
         this.statusCbs.forEach((cb) => cb(this.status, this.ping));
-      } else if (msg.t === "error" && !resolved) {
-        resolved = true;
-        reject?.(new Error(msg.message));
+      } else if (msg.t === "error") {
+        const code = msg.code in ROOM_ERROR_TEXT ? msg.code : "BAD_REQUEST";
+        const error = new RoomConnectionError(code, ROOM_ERROR_TEXT[code]);
+        this.lastError = error;
+        if (!resolved) {
+          resolved = true;
+          reject?.(error);
+        }
+        // A refused (re)join will never succeed by retrying: stop here.
+        this.manualDisconnect = true;
+        this.stopPing();
+        this.clearReconnectTimer();
+        socket.close();
+        this.setStatus("disconnected");
       }
     };
 
@@ -244,7 +318,12 @@ export class WebSocketConnection implements GameConnection {
       if (initial && !resolved) {
         resolved = true;
         this.setStatus("disconnected");
-        reject?.(new Error("Connection closed before welcome"));
+        reject?.(
+          new RoomConnectionError(
+            "UNREACHABLE",
+            "Couldn't reach the room server. Check your connection and try again.",
+          ),
+        );
       } else if (this.backgrounded || !this.networkAvailable) {
         this.setStatus("disconnected");
       } else if (this.hasConnected) {

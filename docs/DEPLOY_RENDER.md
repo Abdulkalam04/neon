@@ -26,10 +26,10 @@ room lists.
    header needs access.
 5. Wait for the first deploy to finish. Check
    `https://<service-name>.onrender.com/health` and expect `OK`. Check
-   `/info` from a configured browser origin for service name, version, room,
-   player, and region details.
+   `/info` from a configured browser origin for service name, version, room
+   and player counts.
 6. Copy the service's `wss://<service-name>.onrender.com` address into the
-   client's multiplayer server setting. Use `ws://localhost:<port>` for local
+   client build as `VITE_WS_URL` (or the Rooms → Advanced field). Use `ws://localhost:<port>` for local
    development.
 
 The Blueprint uses `npm ci && npm run server:build`, then starts the bundled

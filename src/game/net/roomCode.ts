@@ -1,5 +1,1 @@
-export const normalizeRoomCode = (code: string) =>
-  code
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, "")
-    .slice(0, 5);
+export { normalizeRoomCode, isValidRoomCode, ROOM_CODE_LENGTH } from "../../../shared/protocol";

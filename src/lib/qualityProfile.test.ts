@@ -1,60 +1,45 @@
 import { describe, expect, it } from "vitest";
-import { autoTuneStep, mapDeviceToTier, profileFor } from "./qualityProfile";
+import * as quality from "./qualityProfile";
+import { PERFORMANCE_PROFILE, VISUAL_PROFILE, visualProfile } from "./qualityProfile";
 
-describe("adaptive graphics profile logic", () => {
-  it("uses a mid-range tier when device memory and renderer signals are unavailable", () => {
-    expect(mapDeviceToTier({})).toBe(2);
+describe("visual profile (same look on every device)", () => {
+  it("uses one full-detail profile by default, with no device-tier inputs", () => {
+    expect(visualProfile(false)).toBe(VISUAL_PROFILE);
+    expect(VISUAL_PROFILE.speedLines).toBe(true);
+    expect(VISUAL_PROFILE.boostParticles).toBe(true);
+    // The old benchmark / auto-tune API is gone, so nothing can pick a lower tier.
+    expect("mapDeviceToTier" in quality).toBe(false);
+    expect("autoTuneStep" in quality).toBe(false);
+    expect("profileFor" in quality).toBe(false);
   });
 
-  it("maps weak hardware and strong hardware to distinct tiers", () => {
-    expect(
-      mapDeviceToTier({
-        memoryGb: 2,
-        hardwareConcurrency: 4,
-        benchmarkScore: 15_000,
-      }),
-    ).toBe(0);
-    expect(
-      mapDeviceToTier({
-        memoryGb: 8,
-        hardwareConcurrency: 8,
-        benchmarkScore: 250_000,
-        renderer: "Apple GPU",
-      }),
-    ).toBe(3);
+  it("never exposes resolution, food or snake-detail knobs", () => {
+    for (const profile of [VISUAL_PROFILE, PERFORMANCE_PROFILE]) {
+      const keys = Object.keys(profile);
+      for (const forbidden of [
+        "resolutionScale",
+        "maxParticles",
+        "glow",
+        "eyeDetail",
+        "snakeScales",
+        "foodTwinkle",
+        "trailLength",
+      ]) {
+        expect(keys).not.toContain(forbidden);
+      }
+    }
   });
 
-  it("steps quality down one knob at a time and respects cooldown", () => {
-    expect(autoTuneStep(0, "down", true)).toBe(1);
-    const base = profileFor("auto", 3, 0);
-    const firstStep = profileFor("auto", 3, 1);
-    const secondStep = profileFor("auto", 3, 2);
-    expect(firstStep.resolutionScale).toBeLessThan(base.resolutionScale);
-    expect(secondStep.maxParticles).toBeLessThan(firstStep.maxParticles);
-    expect(profileFor("auto", 3, 3).glow).toBe(false);
-    expect(profileFor("auto", 3, 4).nebula).toBe(false);
-    expect(profileFor("auto", 3, 5).trailLength).toBeLessThan(base.trailLength);
-    expect(profileFor("auto", 3, 6).eyeDetail).toBe(false);
-    expect(autoTuneStep(2, "down", false)).toBe(2);
+  it("performance mode only thins decorative particles and shadows", () => {
+    const perf = visualProfile(true);
+    expect(perf).toBe(PERFORMANCE_PROFILE);
+    expect(perf.ambientParticles).toBeLessThan(VISUAL_PROFILE.ambientParticles);
+    expect(perf.burstParticles).toBeLessThan(VISUAL_PROFILE.burstParticles);
+    expect(Object.keys(perf).sort()).toEqual(Object.keys(VISUAL_PROFILE).sort());
   });
 
-  it("steps quality up gradually and never exceeds profile step bounds", () => {
-    expect(autoTuneStep(3, "up", true)).toBe(2);
-    expect(autoTuneStep(0, "up", true)).toBe(0);
-    expect(autoTuneStep(6, "down", true)).toBe(6);
-  });
-
-  it("uses aggressively reduced effects for the two weakest tiers", () => {
-    const tier0 = profileFor("auto", 0);
-    const tier1 = profileFor("auto", 1);
-    const tier2 = profileFor("auto", 2);
-
-    expect(tier0.resolutionScale).toBeLessThan(tier1.resolutionScale);
-    expect(tier1.resolutionScale).toBeLessThan(tier2.resolutionScale);
-    expect(tier0.maxParticles).toBe(8);
-    expect(tier1.maxParticles).toBe(20);
-    expect(tier0.glow).toBe(false);
-    expect(tier1.glow).toBe(false);
-    expect(profileFor("auto", 1, 1).resolutionScale).toBeLessThan(tier1.resolutionScale);
+  it("profiles are immutable so nothing can auto-tune them at runtime", () => {
+    expect(Object.isFrozen(VISUAL_PROFILE)).toBe(true);
+    expect(Object.isFrozen(PERFORMANCE_PROFILE)).toBe(true);
   });
 });

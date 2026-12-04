@@ -19,11 +19,38 @@ import {
   renderGame,
   clearRenderCaches,
   screenToWorld,
+  snapCamera,
   updateCamera,
   worldToScreen,
   type Floater,
   type RenderOptions,
 } from "@/game/render/renderGame";
+import { createCanvasSurface } from "@/game/client/canvasSurface";
+import {
+  attachDesktopInput,
+  createClientInput,
+  resetClientInput,
+  resolveSteering,
+  type ClientInput,
+} from "@/game/client/desktopInput";
+import {
+  advanceFixedStepper,
+  createFixedStepper,
+  resetFixedStepper,
+} from "@/game/client/fixedStep";
+import {
+  capturePreviousTick,
+  createRenderInterpolator,
+  interpolatedView,
+} from "@/game/client/renderInterpolation";
+import { createInputThrottle, shouldSendInput } from "@/game/net/inputThrottle";
+import {
+  applyPrediction,
+  createPredictor,
+  reconcilePredictor,
+  stepPredictor,
+} from "@/game/net/prediction";
+import { createSnapshotClock, stampSnapshot } from "@/game/net/snapshotClock";
 import { releaseSprites } from "@/game/render/spriteSkins";
 import {
   playDeath,
@@ -45,6 +72,7 @@ import {
 import { Joystick } from "@/components/Joystick";
 import {
   BoostMeter,
+  KillFeed,
   DeathScreen,
   Leaderboard,
   Overlay,
@@ -55,24 +83,18 @@ import {
   type DeathStats,
   type HudData,
 } from "@/components/game/Hud";
-const OnlineLobby = lazy(() =>
-  import("@/components/game/OnlineLobby").then((module) => ({ default: module.OnlineLobby })),
+const RoomLobby = lazy(() =>
+  import("@/components/game/RoomLobby").then((module) => ({ default: module.RoomLobby })),
 );
+import type { LobbyBusy } from "@/components/game/RoomLobby";
+import { RoomBadge } from "@/components/game/RoomBadge";
 import { normalizeRoomCode } from "@/game/net/roomCode";
-import { MockConnection } from "@/game/net/MockConnection";
-import { WebSocketConnection } from "@/game/net/WebSocketConnection";
-import { getSelectedServer, waitForServer } from "@/lib/serverConfig";
+import { RoomConnectionError, WebSocketConnection } from "@/game/net/WebSocketConnection";
+import { getRoomServer, waitForServer } from "@/lib/serverConfig";
 import { interpolate, type TimedSnapshot } from "@/game/net/interpolate";
-import type { ConnectionStatus, GameConnection, RegionId } from "@/game/net/types";
-import { profileDevice } from "@/lib/deviceProfile";
+import type { ConnectionStatus, GameConnection, RoomTarget } from "@/game/net/types";
 import { provideTapFeedback } from "@/lib/uiFeedback";
-import {
-  autoTuneStep,
-  profileFor,
-  type AutoTier,
-  type DeviceProfile,
-  type QualityProfile,
-} from "@/lib/qualityProfile";
+import { visualProfile, type VisualProfile } from "@/lib/qualityProfile";
 import {
   initialPauseState,
   reducePauseState,
@@ -81,15 +103,25 @@ import {
 } from "@/lib/pauseState";
 import { clearPlayFlow, currentStorage, readPlayFlow, writePlayFlow } from "@/lib/appPersistence";
 import { reducePlayFlow, restorePlayFlow, type PlayMode } from "@/game/flow/playFlow";
+import { pushKillFeed, visibleKillFeed, type KillFeedEntry } from "@/game/flow/killFeed";
+import { buildHud, createHudScratch, score, type HudScratch } from "@/game/flow/hud";
+import { createEffects, spawnDeathBurst, spawnEatPop } from "@/game/render/effects";
 
 type Mode = PlayMode;
 
-const INTERP_DELAY_MS = 100;
+/**
+ * Other snakes are drawn this far in the past (about two 30 Hz snapshots) so
+ * there is almost always a pair to interpolate between. Was 100 ms at 20 Hz.
+ */
+const INTERP_DELAY_MS = 70;
+/** If snapshots are late, keep extrapolating for at most this long before holding. */
+const MAX_EXTRAPOLATE_MS = 100;
 
 interface PerformanceRuntime {
-  autoTier: AutoTier;
-  profile: QualityProfile;
-  batterySaverActive: boolean;
+  performanceMode: boolean;
+  profile: Readonly<VisualProfile>;
+  /** Device pixels per CSS pixel of the game canvas (min(devicePixelRatio, 2)). */
+  renderScale: number;
 }
 
 const DIFFS: { id: Difficulty; label: string; desc: string; glow: string }[] = [
@@ -98,22 +130,9 @@ const DIFFS: { id: Difficulty; label: string; desc: string; glow: string }[] = [
   { id: "hard", label: "Hard", desc: "25 ruthless hunters", glow: "glow-magenta" },
 ];
 
-const score = (len: number) => Math.floor(len * 10);
 function findSnakeById<T extends { id: number }>(snakes: readonly T[], id: number) {
   for (const snake of snakes) if (snake.id === id) return snake;
   return undefined;
-}
-
-interface HudScratch {
-  topSnakes: Snake[];
-  rows: HudData["rows"];
-  rowPool: HudData["rows"];
-}
-
-function createHudScratch(): HudScratch {
-  const rowPool: HudData["rows"] = [];
-  for (let i = 0; i < 10; i++) rowPool.push({ id: 0, name: "", score: 0, me: false });
-  return { topSnakes: [], rows: [], rowPool };
 }
 
 function updateHudSnapshot(
@@ -122,61 +141,7 @@ function updateHudSnapshot(
   hudRef: { current: HudData | null },
   scratch: HudScratch,
 ) {
-  const { topSnakes, rows, rowPool } = scratch;
-  topSnakes.length = 0;
-  rows.length = 0;
-
-  let total = 0;
-  let rank = 1;
-  let passedPlayer = false;
-  for (const snake of state.snakes) {
-    if (!snake.alive) continue;
-    total++;
-
-    if (snake === player) passedPlayer = true;
-    else if (passedPlayer ? snake.length > player.length : snake.length >= player.length) rank++;
-
-    let insertAt = 0;
-    while (insertAt < topSnakes.length && topSnakes[insertAt]!.length >= snake.length) {
-      insertAt++;
-    }
-    if (insertAt >= 10) continue;
-    const nextLength = Math.min(topSnakes.length + 1, 10);
-    topSnakes.length = nextLength;
-    for (let i = nextLength - 1; i > insertAt; i--) topSnakes[i] = topSnakes[i - 1]!;
-    topSnakes[insertAt] = snake;
-  }
-
-  rows.length = topSnakes.length;
-  for (let i = 0; i < topSnakes.length; i++) {
-    const snake = topSnakes[i]!;
-    const row = rowPool[i]!;
-    row.id = snake.id;
-    row.name = snake.name;
-    row.score = score(snake.length);
-    row.me = snake.isPlayer;
-    rows[i] = row;
-  }
-
-  const hud = hudRef.current ?? {
-    rows,
-    score: 0,
-    rank: 0,
-    total: 0,
-    kills: 0,
-    boosting: false,
-    canBoost: false,
-    fuel: 0,
-  };
-  hud.rows = rows;
-  hud.score = score(player.length);
-  hud.rank = rank;
-  hud.total = total;
-  hud.kills = player.kills;
-  hud.boosting = player.boosting;
-  hud.canBoost = player.length > CFG.minBoostLength;
-  hud.fuel = Math.max(0, Math.min(1, (player.length - CFG.minBoostLength) / 60));
-  hudRef.current = hud;
+  hudRef.current = buildHud(state, player, scratch);
 }
 
 const floaterPool: Floater[] = [];
@@ -212,11 +177,6 @@ function releaseFloaters(floaters: Floater[]) {
   floaters.length = 0;
 }
 
-interface BatteryLike extends EventTarget {
-  level: number;
-  charging: boolean;
-}
-
 export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   const navigate = useNavigate();
   const nickname = useGameStore((s) => s.nickname);
@@ -226,13 +186,12 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   const muted = useGameStore((s) => s.muted);
   const volume = useGameStore((s) => s.volume);
   const showFps = useGameStore((s) => s.showFps);
-  const quality = useGameStore((s) => s.quality);
-  const batterySaver = useGameStore((s) => s.batterySaver);
+  const performanceMode = useGameStore((s) => s.performanceMode);
   const tutorialSeen = useGameStore((s) => s.tutorialSeen);
   const setMuted = useGameStore((s) => s.setMuted);
   const setVolume = useGameStore((s) => s.setVolume);
   const setShowFps = useGameStore((s) => s.setShowFps);
-  const setQuality = useGameStore((s) => s.setQuality);
+  const setPerformanceMode = useGameStore((s) => s.setPerformanceMode);
   const setTutorialSeen = useGameStore((s) => s.setTutorialSeen);
   const setCustomServerUrl = useGameStore((s) => s.setCustomServerUrl);
   const setNickname = useGameStore((s) => s.setNickname);
@@ -263,6 +222,8 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   const gameActive = phase === "playing" || (mode === "ai" && phase === "paused");
   const [runId, setRunId] = useState(0);
   const hudRef = useRef<HudData | null>(null);
+  const killFeedRef = useRef<KillFeedEntry[]>([]);
+  const youIdRef = useRef(0);
   const [pauseState, dispatchPause] = useReducer(
     (state: PauseState, action: PauseAction) => reducePauseState(state, action, mode),
     initialPauseState,
@@ -271,28 +232,22 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   const [onlineMenuOpen, setOnlineMenuOpen] = useState(false);
   const [onlineBackgroundWarning, setOnlineBackgroundWarning] = useState(false);
   const [touch, setTouch] = useState(false);
-  const [region, setRegion] = useState<RegionId>("asia");
-  const [finding, setFinding] = useState(false);
+  const [busy, setBusy] = useState<LobbyBusy | null>(null);
   const [isWakingUp, setIsWakingUp] = useState(false);
   const [wakeElapsedMs, setWakeElapsedMs] = useState(0);
-  const [serverError, setServerError] = useState<string | null>(null);
+  const [serverError, setServerError] = useState<{
+    title: string;
+    message: string;
+    retry: RoomTarget | null;
+  } | null>(null);
   const netStatusRef = useRef<ConnectionStatus>("disconnected");
   const pingRef = useRef(0);
   const fpsRef = useRef(0);
-  const autoTierRef = useRef<AutoTier>(2);
-  const tuningStepRef = useRef(0);
-  const lowBatteryRef = useRef(false);
-  const batterySaverActive = batterySaver || lowBatteryRef.current;
-  const profile = profileFor(
-    quality,
-    autoTierRef.current,
-    quality === "auto" ? tuningStepRef.current : 0,
-  );
+  const profile = visualProfile(performanceMode);
   const showTutorial =
     mode === "ai"
       ? phase === "playing" && !tutorialSeen && !paused
       : phase === "lobby" && !tutorialSeen;
-  const deviceProfile = useRef<DeviceProfile | null>(null);
   const phaseRef = useRef(phase);
   const modeRef = useRef(mode);
   const pauseStateRef = useRef(pauseState);
@@ -348,19 +303,11 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     [],
   );
 
-  const inputRef = useRef<
-    PlayerInput & { mouse: { x: number; y: number } | null; joyAngle: number | null }
-  >({
-    angle: null,
-    boost: false,
-    mouse: null,
-    joyAngle: null,
-  });
+  const inputRef = useRef<ClientInput>(createClientInput());
+  const getRoom = useCallback(() => connRef.current?.room ?? null, []);
+  const getYouId = useCallback(() => youIdRef.current, []);
   const resetInput = useCallback(() => {
-    inputRef.current.boost = false;
-    inputRef.current.angle = null;
-    inputRef.current.joyAngle = null;
-    inputRef.current.mouse = null;
+    resetClientInput(inputRef.current);
     window.dispatchEvent(new Event("neon-reset-input"));
   }, []);
   const requestPause = useCallback(
@@ -397,11 +344,9 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     nickname,
     difficulty,
     skin,
-    quality,
+    performanceMode,
     profile,
-    autoTier: autoTierRef.current,
-    batterySaverSetting: batterySaver,
-    batterySaverActive,
+    renderScale: 1,
     appActive: true,
     vibrationEnabled,
     reduceMotion,
@@ -410,29 +355,10 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   live.current.nickname = nickname;
   live.current.difficulty = difficulty;
   live.current.skin = skin;
-  live.current.quality = quality;
+  live.current.performanceMode = performanceMode;
   live.current.profile = profile;
-  live.current.autoTier = autoTierRef.current;
-  live.current.batterySaverSetting = batterySaver;
-  live.current.batterySaverActive = batterySaverActive;
   live.current.vibrationEnabled = vibrationEnabled;
   live.current.reduceMotion = reduceMotion;
-
-  const applyTuningStep = useCallback((next: number) => {
-    if (next === tuningStepRef.current) return;
-    tuningStepRef.current = next;
-    const activeQuality = live.current["quality"];
-    live.current.profile = profileFor(
-      activeQuality,
-      live.current.autoTier,
-      activeQuality === "auto" ? next : 0,
-    );
-    const root = canvasRef.current?.parentElement;
-    if (root) {
-      root.dataset["quality"] =
-        activeQuality === "auto" ? `tier-${live.current.autoTier}` : activeQuality;
-    }
-  }, []);
 
   useEffect(
     () => () => {
@@ -444,75 +370,6 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   live.current.paused = mode === "ai" && (paused || showTutorial);
 
   useEffect(() => setTouch(window.matchMedia("(pointer: coarse)").matches), []);
-  useEffect(() => {
-    let active = true;
-    const savedTier = Promise.resolve(gameStorage.getItem("neon-auto-tier")).catch(
-      (error: unknown) => {
-        console.error("Saved graphics tier could not be loaded", error);
-        return null;
-      },
-    );
-    void Promise.all([profileDevice(), savedTier])
-      .then(([result, saved]) => {
-        if (!active) return;
-        deviceProfile.current = result;
-        const parsedTier = saved === null ? NaN : Number(saved);
-        const tier =
-          Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 3
-            ? (parsedTier as AutoTier)
-            : result.tier;
-        autoTierRef.current = tier;
-        live.current.autoTier = tier;
-        live.current.profile = profileFor(
-          live.current["quality"],
-          tier,
-          live.current["quality"] === "auto" ? tuningStepRef.current : 0,
-        );
-        const root = canvasRef.current?.parentElement;
-        if (root) {
-          root.dataset["quality"] =
-            live.current["quality"] === "auto" ? `tier-${tier}` : live.current["quality"];
-        }
-        if (saved === null || tier !== parsedTier) {
-          void Promise.resolve(gameStorage.setItem("neon-auto-tier", String(tier))).catch(
-            (error: unknown) => console.error("Saved graphics tier could not be updated", error),
-          );
-        }
-      })
-      .catch((error: unknown) => console.error("Device graphics profiling failed", error));
-    return () => {
-      active = false;
-    };
-  }, []);
-  useEffect(() => {
-    clearRenderCaches();
-  }, [quality]);
-  useEffect(() => {
-    let battery: BatteryLike | null = null;
-    const updateBattery = () => {
-      if (!battery) return;
-      lowBatteryRef.current = !battery.charging && battery.level < 0.2;
-      live.current.batterySaverActive = live.current.batterySaverSetting || lowBatteryRef.current;
-    };
-    const nav = navigator as Navigator & { getBattery?: () => Promise<BatteryLike> };
-    if (!nav.getBattery) return;
-    let active = true;
-    void nav
-      .getBattery()
-      .then((result) => {
-        if (!active) return;
-        battery = result;
-        updateBattery();
-        battery.addEventListener("levelchange", updateBattery);
-        battery.addEventListener("chargingchange", updateBattery);
-      })
-      .catch((error: unknown) => console.error("Battery status lookup failed", error));
-    return () => {
-      active = false;
-      battery?.removeEventListener("levelchange", updateBattery);
-      battery?.removeEventListener("chargingchange", updateBattery);
-    };
-  }, []);
   useEffect(() => setAudioMuted(muted), [muted]);
   useEffect(() => setAudioVolume(volume), [volume]);
   useEffect(() => {
@@ -645,10 +502,13 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [mode, phase, pauseState.status, requestPause, requestResume]);
 
+  // Solo vs AI: fixed 60 Hz simulation, frame-rate independent rendering with
+  // interpolation between ticks, full-resolution canvas on every device.
   useEffect(() => {
     if (runId === 0 || mode === "online" || !gameActive) return;
     const canvas = canvasRef.current!;
-    const ctx = canvas.getContext("2d")!;
+    const surface = createCanvasSurface(canvas);
+    const { ctx, view } = surface;
     const state: GameState = createGame({
       difficulty: live.current.difficulty,
       playerName: live.current.nickname.trim() || "Player",
@@ -658,68 +518,16 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     const simulationInput: PlayerInput = { angle: null, boost: false };
     const simulationInputs: Inputs = { [state.playerId]: simulationInput };
     const cam = createCamera();
-    const view = { w: 0, h: 0 };
+    const interp = createRenderInterpolator();
+    const stepper = createFixedStepper();
     const headScreen = { x: 0, y: 0 };
     const mouseWorld = { x: 0, y: 0 };
-    let backingScale = 1;
-    let resizeProfileScale = -1;
-    let resizeTier = -1;
-    const resize = () => {
-      view.w = canvas.clientWidth;
-      view.h = canvas.clientHeight;
-      const profile = live.current.profile;
-      resizeProfileScale = profile.resolutionScale;
-      resizeTier = live.current.autoTier;
-      const dprCap = live.current.autoTier <= 1 ? 1.5 : 2;
-      backingScale = Math.min(
-        Math.min(window.devicePixelRatio || 1, dprCap) * profile.resolutionScale,
-        (live.current.autoTier <= 1 ? 2048 : 4096) / Math.max(view.w, view.h, 1),
-      );
-      const width = Math.max(1, Math.round(view.w * backingScale));
-      const height = Math.max(1, Math.round(view.h * backingScale));
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
-    };
-    resize();
-    window.addEventListener("resize", resize);
-
     const inp = inputRef.current;
-    const onMove = (e: PointerEvent) => {
-      if (e.pointerType === "mouse") {
-        if (inp.mouse) {
-          inp.mouse.x = e.clientX;
-          inp.mouse.y = e.clientY;
-        } else {
-          inp.mouse = { x: e.clientX, y: e.clientY };
-        }
-      }
-    };
-    const onDown = (e: PointerEvent) => {
-      if (e.pointerType === "mouse" && e.button === 0 && !live.current.paused) inp.boost = true;
-    };
-    const onUp = (e: PointerEvent) => {
-      if (e.pointerType === "mouse") inp.boost = false;
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.code === "Space") {
-        e.preventDefault();
-        inp.boost = e.type === "keydown" && !live.current.paused;
-      }
-    };
-    canvas.addEventListener("pointermove", onMove);
-    canvas.addEventListener("pointerdown", onDown);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("keyup", onKey);
-    // Reset boost if the page is hidden or the window loses focus (stuck-boost safety).
-    const resetBoost = () => {
-      inp.boost = false;
-    };
-    window.addEventListener("blur", resetBoost);
-    document.addEventListener("visibilitychange", resetBoost);
+    const detachInput = attachDesktopInput(canvas, inp, () => live.current.paused);
 
     let appActive = live.current.appActive;
     const floaters: Floater[] = [];
+    const effects = createEffects();
     const renderOptions: RenderOptions = {
       time: 0,
       playerSkin: live.current.skin,
@@ -727,23 +535,18 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       profile: live.current.profile,
       shake: 0,
       floaters,
+      effects,
     };
     let shake = 0;
     let best = 0;
     let aliveTicks = 0;
     let dead = false;
+    let cameraReady = false;
     let raf = 0,
-      acc = 0,
-      last = performance.now(),
       gameTime = 0,
-      frame = 0;
+      lastHudAt = -Infinity;
     let fpsFrames = 0,
-      fpsStart = last;
-    let slowSince = 0,
-      fastSince = 0,
-      lastTuneAt = -Infinity,
-      lastDraw = 0,
-      averageFrameMs = 16.67;
+      fpsStart = performance.now();
     let previousBoost = false;
     const hudScratch = createHudScratch();
 
@@ -752,77 +555,62 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         raf = 0;
         return;
       }
-      const frameMs = now - last;
-      const elapsed = Math.min(0.1, frameMs / 1000);
-      last = now;
-      averageFrameMs = averageFrameMs * 0.9 + frameMs * 0.1;
-      if (live.current.quality === "auto" && !live.current.batterySaverActive) {
-        if (averageFrameMs > 20) {
-          slowSince ||= now;
-          fastSince = 0;
-          if (now - slowSince >= 800 && now - lastTuneAt >= 2500) {
-            const next = autoTuneStep(tuningStepRef.current, "down", true);
-            applyTuningStep(next);
-            lastTuneAt = now;
-            slowSince = now;
-          }
-        } else if (averageFrameMs < 14) {
-          fastSince ||= now;
-          slowSince = 0;
-          if (now - fastSince >= 8000 && now - lastTuneAt >= 6000) {
-            const next = autoTuneStep(tuningStepRef.current, "up", true);
-            applyTuningStep(next);
-            lastTuneAt = now;
-            fastSince = now;
-          }
-        } else {
-          slowSince = 0;
-          fastSince = 0;
-        }
+      const paused = live.current.paused;
+      let steps = 0;
+      let alpha = 1;
+      let elapsedMs = 0;
+      if (paused) {
+        resetFixedStepper(stepper, now);
+        previousBoost = false;
+      } else {
+        ({ steps, alpha, elapsedMs } = advanceFixedStepper(stepper, now));
       }
+      const elapsed = elapsedMs / 1000;
       const player = findSnakeById(state.snakes, state.playerId)!;
 
-      if (inp.joyAngle !== null) inp.angle = inp.joyAngle;
-      else if (inp.mouse) {
-        const hs = worldToScreen(cam, view, player.body[0]!, headScreen);
-        inp.angle = Math.atan2(inp.mouse.y - hs.y, inp.mouse.x - hs.x);
+      if (!paused) {
+        const hs = player.alive ? worldToScreen(cam, view, player.body[0]!, headScreen) : null;
+        inp.angle = resolveSteering(inp, hs, player.angle);
+        gameTime += elapsedMs;
       }
-
-      if (!live.current.paused) {
-        acc = Math.min(acc + elapsed, DT * 3);
-        gameTime += elapsed * 1000;
-        let catchUpSteps = 0;
-        while (acc >= DT && catchUpSteps < 3) {
-          if (live.current.vibrationEnabled && inp.boost && !previousBoost)
-            void vibrate("boost").catch(console.error);
-          previousBoost = inp.boost;
-          simulationInput.angle = inp.angle;
-          simulationInput.boost = inp.boost;
-          update(state, simulationInputs, DT);
-          acc -= DT;
-          catchUpSteps++;
-          if (player.alive) {
-            aliveTicks++;
-            best = Math.max(best, player.length);
-          }
-          for (const e of state.events) {
-            if (e.type === "eat") {
-              floaters.push(
-                acquireFloater(e.x, e.y, `+${Math.max(1, Math.round(e.value * 10))}`, gameTime),
-              );
-              if (live.current.appActive) playEat();
-              if (e.value >= 5 && e.snakeId === state.playerId) {
-                if (live.current.vibrationEnabled) void vibrate("big-eat").catch(console.error);
-              }
-            } else if (e.type === "death" && e.isPlayer && !dead) {
+      for (let step = 0; step < steps; step++) {
+        if (live.current.vibrationEnabled && inp.boost && !previousBoost)
+          void vibrate("boost").catch(console.error);
+        previousBoost = inp.boost;
+        simulationInput.angle = inp.angle;
+        simulationInput.boost = inp.boost;
+        capturePreviousTick(interp, state);
+        update(state, simulationInputs, DT);
+        if (player.alive) {
+          aliveTicks++;
+          best = Math.max(best, player.length);
+        }
+        for (const e of state.events) {
+          if (e.type === "eat") {
+            // Only the player's own meals pop, float a "+N" and make a sound
+            // (bots eat constantly; that used to spam floaters and audio).
+            if (e.snakeId !== state.playerId) continue;
+            floaters.push(
+              acquireFloater(e.x, e.y, `+${Math.max(1, Math.round(e.value * 10))}`, gameTime),
+            );
+            spawnEatPop(effects, e.x, e.y, e.hue, gameTime, live.current.profile);
+            if (live.current.appActive) playEat();
+            if (e.value >= 5 && live.current.vibrationEnabled) {
+              void vibrate("big-eat").catch(console.error);
+            }
+          } else if (e.type === "death") {
+            pushKillFeed(killFeedRef, e, state.playerId);
+            spawnDeathBurst(effects, e.x, e.y, e.hue, e.length, gameTime, live.current.profile);
+            if (e.isPlayer && e.snakeId === state.playerId && !dead) {
               dead = true;
               inp.boost = false; // reset boost on death
-              shake = 1;
+              shake = 0.7;
               if (live.current.appActive) playDeath();
               if (live.current.vibrationEnabled) void vibrate("death").catch(console.error);
               const stats: DeathStats = {
                 killedBy: e.killerName,
-                finalScore: score(player.length),
+                finalLength: e.length,
+                finalScore: score(e.length),
                 rank: hudRef.current?.rank ?? 0,
                 bestScore: score(best),
                 seconds: aliveTicks / TICK_RATE,
@@ -835,52 +623,48 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
             }
           }
         }
-      } else {
-        acc = 0;
-        previousBoost = false;
       }
 
-      setBoostSound(player.alive && player.boosting && !live.current.paused);
+      setBoostSound(player.alive && player.boosting && !paused);
       trimFloaters(floaters, gameTime);
-      if (!live.current.paused) shake = Math.max(0, shake - elapsed * 1.8);
+      if (!paused) shake = Math.max(0, shake - elapsed * 2.2);
 
-      if (!live.current.paused) updateCamera(cam, state, view, 1 / 60);
-      if (live.current.batterySaverActive && now - lastDraw < 1000 / 30) {
-        raf = requestAnimationFrame(loop);
-        return;
-      }
-      if (
-        resizeProfileScale !== live.current.profile.resolutionScale ||
-        resizeTier !== live.current.autoTier
-      ) {
-        resize();
-      }
       if (!view.w || !view.h) {
         raf = requestAnimationFrame(loop);
         return;
       }
-      lastDraw = now;
+      const renderState = interpolatedView(interp, state, paused ? 1 : alpha);
+      if (!cameraReady) {
+        snapCamera(cam, renderState, view);
+        cameraReady = true;
+      }
+      updateCamera(cam, renderState, view, paused ? 0 : elapsed);
+
       fpsFrames++;
       if (now - fpsStart >= 500) {
         fpsRef.current = Math.round((fpsFrames * 1000) / (now - fpsStart));
+        live.current.renderScale = canvas.width / Math.max(1, view.w);
         fpsFrames = 0;
         fpsStart = now;
       }
-      ctx.setTransform(canvas.width / view.w, 0, 0, canvas.height / view.h, 0, 0);
+      surface.beginFrame();
       renderOptions.time = gameTime;
       renderOptions.playerSkin = live.current.skin;
       renderOptions.mouseWorld = inp.mouse ? screenToWorld(cam, view, inp.mouse, mouseWorld) : null;
       renderOptions.profile = live.current.profile;
-      renderOptions.shake = live.current.profile.shake && !live.current.reduceMotion ? shake : 0;
-      renderGame(ctx, state, cam, view, renderOptions);
+      renderOptions.shake = live.current.reduceMotion ? 0 : shake;
+      renderGame(ctx, renderState, cam, view, renderOptions);
 
-      if (frame++ % 12 === 0) updateHudSnapshot(state, player, hudRef, hudScratch);
+      if (now - lastHudAt >= 150) {
+        lastHudAt = now;
+        updateHudSnapshot(state, player, hudRef, hudScratch);
+      }
       raf = requestAnimationFrame(loop);
     };
     const handleActivity = (isActive: boolean) => {
       appActive = isActive;
       live.current.appActive = isActive;
-      resetBoost();
+      inp.boost = false;
       if (!isActive) {
         releaseSprites();
         if (raf) cancelAnimationFrame(raf);
@@ -889,14 +673,10 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         suspendAudio();
         clearRenderCaches();
       } else {
-        last = performance.now();
-        lastDraw = 0;
+        resetFixedStepper(stepper, null);
         fpsFrames = 0;
-        fpsStart = last;
-        averageFrameMs = 16.67;
-        slowSince = 0;
-        fastSince = 0;
-        lastTuneAt = last;
+        fpsStart = performance.now();
+        surface.resize();
         if (!raf) raf = requestAnimationFrame(loop);
       }
     };
@@ -914,6 +694,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     };
     const onContextRestored = () => {
       clearRenderCaches();
+      surface.resize();
       if (!document.hidden && appActive && !raf) raf = requestAnimationFrame(loop);
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -927,94 +708,40 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       cancelAnimationFrame(raf);
       releaseFloaters(floaters);
       setBoostSound(false);
-      window.removeEventListener("resize", resize);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("keyup", onKey);
-      window.removeEventListener("blur", resetBoost);
-      document.removeEventListener("visibilitychange", resetBoost);
+      detachInput();
+      surface.dispose();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("neon-app-state", onAppState);
       window.removeEventListener("pagehide", clearRenderCaches);
       canvas.removeEventListener("contextlost", onContextLost);
       canvas.removeEventListener("contextrestored", onContextRestored);
-      inp.boost = false;
-      inp.angle = null;
-      inp.joyAngle = null;
+      resetClientInput(inp);
     };
-  }, [applyTuningStep, gameActive, mode, runId]);
+  }, [gameActive, mode, runId]);
 
-  // Online: render snapshots from the connection, interpolated INTERP_DELAY_MS behind.
+  // Rooms: other snakes are interpolated from server snapshots a little in the
+  // past; the local snake is predicted on the client and gently reconciled.
   useEffect(() => {
     if (runId === 0 || mode !== "online" || phase !== "playing") return;
     const conn = connRef.current;
     if (!conn) return;
     const canvas = canvasRef.current!;
-    const ctx = canvas.getContext("2d")!;
+    const surface = createCanvasSurface(canvas);
+    const { ctx, view } = surface;
     const cam = createCamera();
-    const view = { w: 0, h: 0 };
+    const stepper = createFixedStepper();
+    const throttle = createInputThrottle();
     const headScreen = { x: 0, y: 0 };
     const mouseWorld = { x: 0, y: 0 };
-    let backingScale = 1;
-    let resizeProfileScale = -1;
-    let resizeTier = -1;
-    const resize = () => {
-      view.w = canvas.clientWidth;
-      view.h = canvas.clientHeight;
-      const profile = live.current.profile;
-      resizeProfileScale = profile.resolutionScale;
-      resizeTier = live.current.autoTier;
-      const dprCap = live.current.autoTier <= 1 ? 1.5 : 2;
-      backingScale = Math.min(
-        Math.min(window.devicePixelRatio || 1, dprCap) * profile.resolutionScale,
-        (live.current.autoTier <= 1 ? 2048 : 4096) / Math.max(view.w, view.h, 1),
-      );
-      const width = Math.max(1, Math.round(view.w * backingScale));
-      const height = Math.max(1, Math.round(view.h * backingScale));
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
-    };
-    resize();
-    window.addEventListener("resize", resize);
-
     const inp = inputRef.current;
-    const onMove = (e: PointerEvent) => {
-      if (e.pointerType === "mouse") {
-        if (inp.mouse) {
-          inp.mouse.x = e.clientX;
-          inp.mouse.y = e.clientY;
-        } else {
-          inp.mouse = { x: e.clientX, y: e.clientY };
-        }
-      }
-    };
-    const onDown = (e: PointerEvent) => {
-      if (e.pointerType === "mouse" && e.button === 0) inp.boost = true;
-    };
-    const onUp = (e: PointerEvent) => {
-      if (e.pointerType === "mouse") inp.boost = false;
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.code === "Space") {
-        e.preventDefault();
-        inp.boost = e.type === "keydown";
-      }
-    };
-    canvas.addEventListener("pointermove", onMove);
-    canvas.addEventListener("pointerdown", onDown);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("keyup", onKey);
-    // Stuck-boost safety: clear boost if the page hides or window loses focus.
-    const resetBoost = () => {
-      inp.boost = false;
-    };
-    window.addEventListener("blur", resetBoost);
-    document.addEventListener("visibilitychange", resetBoost);
+    const detachInput = attachDesktopInput(canvas, inp, () => false);
+    const predictor = createPredictor();
+    const clock = createSnapshotClock();
 
     let appActive = live.current.appActive;
     const buffer: TimedSnapshot[] = [];
     const floaters: Floater[] = [];
+    const effects = createEffects();
     const renderOptions: RenderOptions = {
       time: 0,
       playerSkin: live.current.skin,
@@ -1022,56 +749,60 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       profile: live.current.profile,
       shake: 0,
       floaters,
+      effects,
     };
     let shake = 0,
       best = 0,
       dead = false,
       raf = 0,
-      frame = 0;
+      cameraReady = false,
+      lastHudAt = -Infinity;
     const startedAt = performance.now();
-    let last = startedAt;
     let fpsFrames = 0,
       fpsStart = startedAt;
-    let slowSince = 0,
-      fastSince = 0,
-      lastTuneAt = -Infinity,
-      lastDraw = 0,
-      averageFrameMs = 16.67;
     let previousBoost = false;
     const hudScratch = createHudScratch();
 
     conn.onState((snap) => {
       const now = performance.now();
-      buffer.push({ snap, at: now });
+      buffer.push({ snap, at: stampSnapshot(clock, snap.tick, now) });
       if (buffer.length > 30) buffer.splice(0, buffer.length - 30);
+      youIdRef.current = snap.youId;
       const me = findSnakeById(snap.snakes, snap.youId);
       if (me?.alive) best = Math.max(best, me.length);
+      reconcilePredictor(predictor, snap, now, pingRef.current);
       for (const e of snap.events) {
         if (e.type === "eat" && e.snakeId === snap.youId) {
           floaters.push(acquireFloater(e.x, e.y, `+${Math.max(1, Math.round(e.value * 10))}`, now));
+          spawnEatPop(effects, e.x, e.y, e.hue, now, live.current.profile);
           if (live.current.appActive) playEat();
           if (live.current.vibrationEnabled && e.value >= 5)
             void vibrate("big-eat").catch(console.error);
-        } else if (e.type === "death" && e.snakeId === snap.youId && !dead) {
-          dead = true;
-          inp.boost = false; // reset boost on death
-          shake = 1;
-          if (live.current.appActive) playDeath();
-          if (live.current.vibrationEnabled) void vibrate("death").catch(console.error);
-          const stats: DeathStats = {
-            killedBy: e.killerName,
-            finalScore: score(me?.length ?? 0),
-            rank: hudRef.current?.rank ?? 0,
-            bestScore: score(best),
-            seconds: (now - startedAt) / 1000,
-            kills: me?.kills ?? 0,
-          };
-          if (deathTimer.current) clearTimeout(deathTimer.current);
-          deathTimer.current = setTimeout(() => {
-            conn.disconnect();
-            connRef.current = null;
-            dispatchFlow({ type: "die", stats });
-          }, 1100);
+        } else if (e.type === "death") {
+          pushKillFeed(killFeedRef, e, snap.youId);
+          spawnDeathBurst(effects, e.x, e.y, e.hue, e.length, now, live.current.profile);
+          if (e.snakeId === snap.youId && !dead) {
+            dead = true;
+            inp.boost = false; // reset boost on death
+            shake = 0.7;
+            if (live.current.appActive) playDeath();
+            if (live.current.vibrationEnabled) void vibrate("death").catch(console.error);
+            const stats: DeathStats = {
+              killedBy: e.killerName,
+              finalLength: e.length,
+              finalScore: score(e.length),
+              rank: hudRef.current?.rank ?? 0,
+              bestScore: score(best),
+              seconds: (now - startedAt) / 1000,
+              kills: me?.kills ?? 0,
+            };
+            if (deathTimer.current) clearTimeout(deathTimer.current);
+            deathTimer.current = setTimeout(() => {
+              conn.disconnect();
+              connRef.current = null;
+              dispatchFlow({ type: "die", stats });
+            }, 1100);
+          }
         }
       }
     });
@@ -1081,90 +812,67 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         raf = 0;
         return;
       }
-      const frameMs = now - last;
-      const elapsed = Math.min(0.1, frameMs / 1000);
-      last = now;
-      averageFrameMs = averageFrameMs * 0.9 + frameMs * 0.1;
-      if (live.current.quality === "auto" && !live.current.batterySaverActive) {
-        if (averageFrameMs > 20) {
-          slowSince ||= now;
-          fastSince = 0;
-          if (now - slowSince >= 800 && now - lastTuneAt >= 2500) {
-            const next = autoTuneStep(tuningStepRef.current, "down", true);
-            applyTuningStep(next);
-            lastTuneAt = now;
-            slowSince = now;
-          }
-        } else if (averageFrameMs < 14) {
-          fastSince ||= now;
-          slowSince = 0;
-          if (now - fastSince >= 8000 && now - lastTuneAt >= 6000) {
-            const next = autoTuneStep(tuningStepRef.current, "up", true);
-            applyTuningStep(next);
-            lastTuneAt = now;
-            fastSince = now;
-          }
-        } else {
-          slowSince = 0;
-          fastSince = 0;
-        }
-      }
-      const state = interpolate(buffer, now - INTERP_DELAY_MS);
+      const { steps, alpha, elapsedMs } = advanceFixedStepper(stepper, now);
+      const elapsed = elapsedMs / 1000;
+      const state = interpolate(buffer, now - INTERP_DELAY_MS, MAX_EXTRAPOLATE_MS);
       if (live.current.vibrationEnabled && inp.boost && !previousBoost)
         void vibrate("boost").catch(console.error);
       previousBoost = inp.boost;
       if (state) {
-        const player = findSnakeById(state.snakes, state.playerId);
-        if (player) {
-          if (inp.joyAngle !== null) inp.angle = inp.joyAngle;
-          else if (inp.mouse) {
-            const hs = worldToScreen(cam, view, player.body[0]!, headScreen);
-            inp.angle = Math.atan2(inp.mouse.y - hs.y, inp.mouse.x - hs.x);
+        const serverPlayer = findSnakeById(state.snakes, state.playerId);
+        const predicted = predictor.snake;
+        const steerFrom = predicted?.alive ? predicted : serverPlayer;
+        if (steerFrom) {
+          const hs = steerFrom.alive
+            ? worldToScreen(cam, view, steerFrom.body[0]!, headScreen)
+            : null;
+          inp.angle = resolveSteering(inp, hs, steerFrom.angle);
+          if (shouldSendInput(throttle, now, inp.angle, inp.boost)) {
+            conn.sendInput(inp.angle, inp.boost);
           }
-          conn.sendInput(inp.angle, inp.boost);
-          setBoostSound(player.alive && player.boosting);
         }
+        for (let step = 0; step < steps; step++) stepPredictor(predictor, inp.angle, inp.boost);
+        const renderState = applyPrediction(predictor, state, alpha);
+        const player = findSnakeById(renderState.snakes, renderState.playerId);
+        setBoostSound(!!player?.alive && player.boosting);
         trimFloaters(floaters, now);
-        shake = Math.max(0, shake - elapsed * 1.8);
-        updateCamera(cam, state, view, 1 / 60);
-        if (live.current.batterySaverActive && now - lastDraw < 1000 / 30) {
-          raf = requestAnimationFrame(loop);
-          return;
-        }
-        if (
-          resizeProfileScale !== live.current.profile.resolutionScale ||
-          resizeTier !== live.current.autoTier
-        ) {
-          resize();
-        }
+        shake = Math.max(0, shake - elapsed * 2.2);
         if (!view.w || !view.h) {
           raf = requestAnimationFrame(loop);
           return;
         }
-        lastDraw = now;
+        if (!cameraReady && player) {
+          snapCamera(cam, renderState, view);
+          cameraReady = true;
+        }
+        updateCamera(cam, renderState, view, elapsed);
         fpsFrames++;
         if (now - fpsStart >= 500) {
           fpsRef.current = Math.round((fpsFrames * 1000) / (now - fpsStart));
+          live.current.renderScale = canvas.width / Math.max(1, view.w);
           fpsFrames = 0;
           fpsStart = now;
         }
-        ctx.setTransform(canvas.width / view.w, 0, 0, canvas.height / view.h, 0, 0);
+        surface.beginFrame();
         renderOptions.time = now;
         renderOptions.playerSkin = live.current.skin;
         renderOptions.mouseWorld = inp.mouse
           ? screenToWorld(cam, view, inp.mouse, mouseWorld)
           : null;
         renderOptions.profile = live.current.profile;
-        renderOptions.shake = live.current.profile.shake && !live.current.reduceMotion ? shake : 0;
-        renderGame(ctx, state, cam, view, renderOptions);
-        if (player && frame++ % 12 === 0) updateHudSnapshot(state, player, hudRef, hudScratch);
+        renderOptions.shake = live.current.reduceMotion ? 0 : shake;
+        renderGame(ctx, renderState, cam, view, renderOptions);
+        if (player && now - lastHudAt >= 150) {
+          lastHudAt = now;
+          updateHudSnapshot(renderState, player, hudRef, hudScratch);
+        }
       }
       raf = requestAnimationFrame(loop);
     };
     const handleActivity = (isActive: boolean) => {
       appActive = isActive;
       live.current.appActive = isActive;
-      resetBoost();
+      inp.boost = false;
       if (!isActive) {
         releaseSprites();
         if (raf) cancelAnimationFrame(raf);
@@ -1173,14 +881,10 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         suspendAudio();
         clearRenderCaches();
       } else {
-        last = performance.now();
-        lastDraw = 0;
+        resetFixedStepper(stepper, null);
         fpsFrames = 0;
-        fpsStart = last;
-        averageFrameMs = 16.67;
-        slowSince = 0;
-        fastSince = 0;
-        lastTuneAt = last;
+        fpsStart = performance.now();
+        surface.resize();
         resumeAudio();
         if (!raf) raf = requestAnimationFrame(loop);
       }
@@ -1199,6 +903,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     };
     const onContextRestored = () => {
       clearRenderCaches();
+      surface.resize();
       if (!document.hidden && appActive && !raf) raf = requestAnimationFrame(loop);
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -1212,22 +917,16 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       cancelAnimationFrame(raf);
       releaseFloaters(floaters);
       setBoostSound(false);
-      window.removeEventListener("resize", resize);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("keyup", onKey);
-      window.removeEventListener("blur", resetBoost);
-      document.removeEventListener("visibilitychange", resetBoost);
+      detachInput();
+      surface.dispose();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("neon-app-state", onAppState);
       window.removeEventListener("pagehide", clearRenderCaches);
       canvas.removeEventListener("contextlost", onContextLost);
       canvas.removeEventListener("contextrestored", onContextRestored);
-      inp.boost = false;
-      inp.angle = null;
-      inp.joyAngle = null;
+      resetClientInput(inp);
     };
-  }, [applyTuningStep, mode, phase, runId]);
+  }, [mode, phase, runId]);
 
   const playVsAi = () => {
     connectionAttemptRef.current++;
@@ -1244,11 +943,24 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     setServerError(null);
     setIsWakingUp(false);
     setWakeElapsedMs(0);
-    setFinding(false);
+    setBusy(null);
     navigate({ to: "/play", search: { mode: "ai" }, replace: true });
   };
 
-  const startOnline = async () => {
+  const cancelConnecting = () => {
+    connectionAttemptRef.current++;
+    connectionAbortRef.current?.abort();
+    connectionAbortRef.current = null;
+    connRef.current?.disconnect();
+    connRef.current = null;
+    setBusy(null);
+    setIsWakingUp(false);
+    setWakeElapsedMs(0);
+    dispatchFlow({ type: "return-to-lobby" });
+  };
+
+  /** Create a room (host picks difficulty) or join one by code. */
+  const startOnline = async (target: RoomTarget) => {
     const attempt = ++connectionAttemptRef.current;
     connectionAbortRef.current?.abort();
     const abortController = new AbortController();
@@ -1259,15 +971,20 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     setAudioMuted(muted);
     connRef.current?.disconnect();
     hudRef.current = null;
+    killFeedRef.current = [];
     dispatchPause({ type: "reset" });
     setOnlineMenuOpen(false);
-    setFinding(true);
+    setBusy(
+      "create" in target
+        ? { kind: "create", difficulty: target.create }
+        : { kind: "join", code: target.join },
+    );
     setServerError(null);
-    setIsWakingUp(true);
+    setIsWakingUp(false);
     setWakeElapsedMs(0);
 
     try {
-      const server = getSelectedServer(customServerUrl);
+      const server = getRoomServer(customServerUrl);
       await waitForServer(
         server,
         (elapsedMs) => {
@@ -1278,8 +995,9 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         abortController.signal,
       );
       if (connectionAttemptRef.current !== attempt) return;
+      setIsWakingUp(false);
 
-      const conn = new WebSocketConnection(region, server.wsUrl);
+      const conn = new WebSocketConnection(server.wsUrl);
       connRef.current = conn;
       conn.onStatus((status, ping) => {
         pingRef.current = ping;
@@ -1287,22 +1005,21 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
           netStatusRef.current = status;
         }
       });
-      await conn.connect(nickname.trim() || "Player", skin, room || flow.room);
-      setIsWakingUp(false);
-      if (connRef.current !== conn) return;
-      setFinding(false);
+      const joined = await conn.connect(nickname.trim() || "Player", skin, target);
+      if (connRef.current !== conn || connectionAttemptRef.current !== attempt) return;
+      setBusy(null);
+      // Put the code in the URL so it can be shared / restored, and remember it for rejoining.
+      dispatchFlow({ type: "set-room", room: joined.code });
+      void navigate({ to: "/play", search: { mode: "online", room: joined.code }, replace: true });
       beginLoading();
     } catch (error) {
       if (connectionAttemptRef.current !== attempt) return;
       connRef.current?.disconnect();
       connRef.current = null;
       setIsWakingUp(false);
-      setFinding(false);
-      setServerError(
-        error instanceof Error
-          ? error.message
-          : "The multiplayer server is unreachable. Please try again.",
-      );
+      setBusy(null);
+      dispatchFlow({ type: "return-to-lobby" });
+      setServerError(describeRoomError(error, target));
     } finally {
       if (connectionAbortRef.current === abortController) connectionAbortRef.current = null;
     }
@@ -1316,10 +1033,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   };
 
   const start = () => {
-    if (mode === "online") {
-      void startOnline();
-      return;
-    }
+    if (mode === "online") return;
     unlockAudio();
     setAudioMuted(muted);
     setAudioVolume(volume);
@@ -1360,7 +1074,8 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     connRef.current?.disconnect();
     connRef.current = null;
     dispatchFlow({ type: "play-again" });
-    void startOnline();
+    // Rejoin the same room (it stays open for 30 s after the last player leaves).
+    if (flow.room) void startOnline({ join: flow.room });
   };
 
   const returnToMainMenu = () => {
@@ -1403,7 +1118,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     <div
       className="game-screen screen-enter relative w-screen overflow-hidden bg-background select-none"
       data-reduce-motion={reduceMotion}
-      data-quality={quality === "auto" ? `tier-${autoTierRef.current}` : quality}
+      data-performance={performanceMode ? "on" : "off"}
       onClickCapture={(event) =>
         provideTapFeedback(event.target, { vibrationEnabled, muted, volume })
       }
@@ -1423,14 +1138,20 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         showPerformance={phase === "playing" || (mode === "ai" && paused)}
         showFps={showFps}
         runtimeRef={live}
+        killFeedRef={killFeedRef}
       />
       <ConnectionStatusOverlay
         mode={mode}
         showHud={showHud}
         statusRef={netStatusRef}
+        errorMessage={
+          connRef.current instanceof WebSocketConnection
+            ? (connRef.current.lastError?.message ?? null)
+            : null
+        }
         onReconnect={() => {
           dispatchFlow({ type: "return-to-lobby" });
-          void startOnline();
+          if (flow.room) void startOnline({ join: flow.room });
         }}
         onPlayOffline={playVsAi}
       />
@@ -1500,54 +1221,69 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         </Overlay>
       )}
 
-      {mode === "online" && (phase === "lobby" || phase === "connecting") && !showTutorial && (
-        <Overlay>
-          <Suspense fallback={<p role="status">Preparing multiplayer lobby…</p>}>
-            <OnlineLobby
-              region={region}
-              onRegion={setRegion}
-              room={room || flow.room}
-              onRoom={(code) => {
-                dispatchFlow({ type: "set-room", room: code ?? "" });
-                void navigate({
-                  to: "/play",
-                  search: { mode: "online", ...(code ? { room: code } : {}) },
-                  replace: true,
-                });
-              }}
-              finding={finding}
-              isWakingUp={isWakingUp}
-              wakeElapsedMs={wakeElapsedMs}
-              customServerUrl={customServerUrl}
-              onCustomServerUrl={setCustomServerUrl}
-              onPlay={start}
-            />
-          </Suspense>
-        </Overlay>
-      )}
+      {mode === "online" &&
+        (phase === "lobby" || phase === "connecting") &&
+        !showTutorial &&
+        !serverError && (
+          <Overlay>
+            <Suspense fallback={<p role="status">Opening rooms…</p>}>
+              <RoomLobby
+                initialCode={room || flow.room}
+                busy={busy}
+                isWakingUp={isWakingUp}
+                wakeElapsedMs={wakeElapsedMs}
+                customServerUrl={customServerUrl}
+                onCustomServerUrl={setCustomServerUrl}
+                onCreate={(d) => void startOnline({ create: d })}
+                onJoin={(code) => void startOnline({ join: code })}
+                onCancel={cancelConnecting}
+                onPlayAi={playVsAi}
+              />
+            </Suspense>
+          </Overlay>
+        )}
 
       {serverError && (
         <Overlay dim>
-          <div className="flex h-12 w-12 items-center justify-center rounded-full border-2 border-neon-magenta/40 bg-neon-magenta/10 text-2xl">
+          <div
+            className="flex h-12 w-12 items-center justify-center rounded-full border-2 border-neon-magenta/40 bg-neon-magenta/10 text-2xl"
+            aria-hidden
+          >
             ⚠️
           </div>
-          <h2 className="text-glow mt-4 font-display text-2xl sm:text-3xl">Server Unreachable</h2>
-          <p className="mt-2 max-w-sm text-center text-sm text-muted-foreground">{serverError}</p>
-          <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+          <h2 className="text-glow mt-4 text-center font-display text-2xl sm:text-3xl">
+            {serverError.title}
+          </h2>
+          <p role="alert" className="mt-2 max-w-sm text-center text-sm text-muted-foreground">
+            {serverError.message}
+          </p>
+          <div className="mt-6 flex w-full flex-col gap-3 sm:flex-row sm:justify-center">
+            {serverError.retry && (
+              <button
+                onClick={() => {
+                  const retry = serverError.retry;
+                  setServerError(null);
+                  if (retry) void startOnline(retry);
+                }}
+                className="neon-btn glow-cyan min-h-12 px-6 text-sm font-semibold"
+              >
+                Try again
+              </button>
+            )}
             <button
               onClick={() => {
                 setServerError(null);
-                void startOnline();
+                dispatchFlow({ type: "return-to-lobby" });
               }}
-              className="neon-btn glow-cyan px-6 py-2.5 text-sm font-semibold"
+              className="neon-btn glow-magenta min-h-12 px-6 text-sm font-semibold"
             >
-              Retry
+              Back to rooms
             </button>
             <button
               onClick={playVsAi}
-              className="neon-btn glow-lime px-6 py-2.5 text-sm font-semibold"
+              className="neon-btn glow-lime min-h-12 px-6 text-sm font-semibold"
             >
-              Play offline vs AI
+              Play vs AI
             </button>
           </div>
         </Overlay>
@@ -1566,6 +1302,14 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
           />
         )}
 
+      {mode === "online" &&
+        (phase === "playing" || phase === "dead") &&
+        (onlineMenuOpen || phase === "dead") && (
+          <div className="absolute inset-safe-top left-1/2 z-[60] mt-16 -translate-x-1/2">
+            <RoomBadge getRoom={getRoom} youId={getYouId} />
+          </div>
+        )}
+
       {((mode === "ai" && phase === "paused" && paused) ||
         (mode === "online" && phase === "playing" && onlineMenuOpen)) && (
         <PauseMenu
@@ -1575,8 +1319,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
           volume={volume}
           vibrationEnabled={vibrationEnabled}
           showFps={showFps}
-          quality={quality}
-          autoTier={autoTierRef.current}
+          performanceMode={performanceMode}
           controlScale={controlScale}
           joystickSize={joystickSize}
           joystickOpacity={joystickOpacity}
@@ -1598,12 +1341,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
           onVolume={setVolume}
           onVibrationEnabled={setVibrationEnabled}
           onShowFps={setShowFps}
-          onQuality={(nextQuality) => {
-            setQuality(nextQuality);
-            if (nextQuality === "auto") {
-              tuningStepRef.current = 0;
-            }
-          }}
+          onPerformanceMode={setPerformanceMode}
           onControlScale={setControlScale}
           onReduceMotion={setReduceMotion}
         />
@@ -1685,12 +1423,14 @@ const ConnectionStatusOverlay = memo(function ConnectionStatusOverlay({
   mode,
   showHud,
   statusRef,
+  errorMessage,
   onReconnect,
   onPlayOffline,
 }: {
   mode: Mode;
   showHud: boolean;
   statusRef: { current: ConnectionStatus };
+  errorMessage: string | null;
   onReconnect: () => void;
   onPlayOffline: () => void;
 }) {
@@ -1720,7 +1460,7 @@ const ConnectionStatusOverlay = memo(function ConnectionStatusOverlay({
       </div>
       <h2 className="text-glow mt-4 font-display text-2xl sm:text-3xl">Connection Lost</h2>
       <p className="mt-2 max-w-sm text-center text-sm text-muted-foreground">
-        Disconnected from the multiplayer server.
+        {errorMessage ?? "Lost the connection to the room server."}
       </p>
       <div className="mt-6 flex flex-col gap-3 sm:flex-row">
         <button
@@ -1733,12 +1473,42 @@ const ConnectionStatusOverlay = memo(function ConnectionStatusOverlay({
           onClick={onPlayOffline}
           className="neon-btn glow-lime px-6 py-2.5 text-sm font-semibold"
         >
-          Play offline vs AI
+          Play vs AI
         </button>
       </div>
     </Overlay>
   );
 });
+
+/** Friendly title/message (and whether retrying makes sense) for a failed room connection. */
+function describeRoomError(
+  error: unknown,
+  target: RoomTarget,
+): { title: string; message: string; retry: RoomTarget | null } {
+  if (error instanceof RoomConnectionError) {
+    switch (error.code) {
+      case "ROOM_NOT_FOUND":
+        return { title: "Room not found", message: error.message, retry: null };
+      case "ROOM_FULL":
+        return { title: "Room is full", message: error.message, retry: target };
+      case "INVALID_CODE":
+        return { title: "Invalid code", message: error.message, retry: null };
+      case "SERVER_FULL":
+        return { title: "Server busy", message: error.message, retry: target };
+      default:
+        return { title: "Server unreachable", message: error.message, retry: target };
+    }
+  }
+  if (error instanceof DOMException && error.name === "AbortError") {
+    return { title: "Cancelled", message: "Connection cancelled.", retry: target };
+  }
+  const detail = error instanceof Error ? error.message : "";
+  return {
+    title: "Server unreachable",
+    message: `Couldn't reach the room server. ${detail || "Check your connection and try again."} You can still play vs AI.`,
+    retry: target,
+  };
+}
 
 const LiveGameHud = memo(function LiveGameHud({
   hudRef,
@@ -1753,6 +1523,7 @@ const LiveGameHud = memo(function LiveGameHud({
   showHud,
   showPerformance,
   showFps,
+  killFeedRef,
 }: {
   hudRef: { current: HudData | null };
   fpsRef: { current: number };
@@ -1766,9 +1537,11 @@ const LiveGameHud = memo(function LiveGameHud({
   showHud: boolean;
   showPerformance: boolean;
   showFps: boolean;
+  killFeedRef: { current: KillFeedEntry[] };
 }) {
   const [, refresh] = useState(0);
-  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  // Leaderboard is part of the HUD; the toggle only hides it on request.
+  const [leaderboardOpen, setLeaderboardOpen] = useState(true);
 
   useEffect(() => {
     if (!showHud && !showPerformance) return;
@@ -1787,6 +1560,9 @@ const LiveGameHud = memo(function LiveGameHud({
             {mode === "online" && (
               <PingBadge ping={pingRef.current} status={netStatusRef.current} />
             )}
+            <div className="max-w-[46vw] sm:max-w-xs">
+              <KillFeed entries={visibleKillFeed(killFeedRef.current, performance.now())} />
+            </div>
           </div>
           <button
             type="button"
@@ -1825,7 +1601,7 @@ const LiveGameHud = memo(function LiveGameHud({
               id="game-leaderboard"
               className="pointer-events-none absolute inset-safe-right z-20 mt-[13.5rem]"
             >
-              <Leaderboard rows={hud.rows} />
+              <Leaderboard rows={hud.rows} myRow={hud.myRow} />
             </div>
           )}
           <div className="pointer-events-none absolute inset-safe-right z-10 bottom-[calc(6rem+env(safe-area-inset-bottom))]">
@@ -1836,10 +1612,10 @@ const LiveGameHud = memo(function LiveGameHud({
       {hud && showFps && showPerformance && (
         <div
           className="glass pointer-events-none absolute inset-safe-top left-1/2 z-[60] mt-14 -translate-x-1/2 rounded-full px-3 py-1 text-xs font-semibold text-primary tabular-nums"
-          aria-label={`${fpsRef.current} frames per second; tier ${runtime.autoTier}; resolution scale ${runtime.profile.resolutionScale.toFixed(2)}`}
+          aria-label={`${fpsRef.current} frames per second; render scale ${runtime.renderScale.toFixed(2)}${runtime.performanceMode ? "; performance mode" : ""}`}
         >
-          {fpsRef.current} FPS · T{runtime.autoTier} · {runtime.profile.resolutionScale.toFixed(2)}×
-          {runtime.batterySaverActive && " · 30 FPS"}
+          {fpsRef.current} FPS · {runtime.renderScale.toFixed(2)}×
+          {runtime.performanceMode && " · Perf"}
         </div>
       )}
     </>
