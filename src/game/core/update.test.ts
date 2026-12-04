@@ -293,6 +293,29 @@ describe("growth: length AND thickness", () => {
   });
 });
 
+describe("large snake body collisions", () => {
+  it("detects a small snake hitting a large snake body across grid cells", () => {
+    const { s, p, bot } = isolated();
+    p.body.forEach((segment) => {
+      segment.x = 57;
+      segment.y = 20;
+    });
+    p.angle = 0;
+    bot.length = CFG.maxSegments;
+    bot.body = Array.from({ length: CFG.maxSegments }, (_, i) => ({
+      x: 121,
+      y: 100 - i * snakeRadius(CFG.maxSegments) * 0.45,
+    }));
+    bot.angle = 0;
+    bot.ai = { targetAngle: 0, boost: false };
+
+    update(s, {}, DT);
+
+    expect(p.alive).toBe(false);
+    expect(bot.alive).toBe(true);
+  });
+});
+
 describe("death drops", () => {
   /**
    * Kills the bot with a boundary death. Its head sits just outside the arena
@@ -326,6 +349,19 @@ describe("death drops", () => {
     for (const o of d) {
       expect(o.r).toBeGreaterThan(maxFood * 1.3);
       expect(o.born).toBeDefined();
+    }
+  });
+
+  it("spaces a small snake's death drops so they do not overlap", () => {
+    const { s } = setup(20);
+    const d = drops(s);
+    expect(d).toHaveLength(CFG.deathOrbMin);
+    for (let i = 0; i < d.length; i++) {
+      for (let j = i + 1; j < d.length; j++) {
+        expect(Math.hypot(d[i]!.x - d[j]!.x, d[i]!.y - d[j]!.y)).toBeGreaterThanOrEqual(
+          d[i]!.r + d[j]!.r + 4,
+        );
+      }
     }
   });
 

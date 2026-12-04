@@ -2,7 +2,7 @@ import { thinkBots, type WorldGrids } from "./ai";
 import { CFG, DIFFICULTY, segmentSpacing, snakeRadius } from "./config";
 import { clearGrid, createGrid, gridInsert, gridQuery } from "./grid";
 import { rand } from "./rng";
-import { addOrb, spawnBot, spawnFood } from "./state";
+import { addOrb, dropSnakeFood, spawnBot, spawnFood } from "./state";
 import type { GameState, Inputs, Snake } from "./types";
 
 const TAU = Math.PI * 2;
@@ -363,7 +363,7 @@ function findCollisions(
     const h = s.body[0]!;
     const hr = snakeRadius(s.length);
     let killer: Snake | null = null;
-    gridQuery(grids.bodies, h.x, h.y, hr + 40, (v) => {
+    gridQuery(grids.bodies, h.x, h.y, hr + snakeRadius(CFG.maxSegments), (v) => {
       const oi = Math.floor(v / 4096);
       if (oi === si) return false;
       const o = state.snakes[oi]!;
@@ -396,29 +396,7 @@ function killSnake(state: GameState, s: Snake, killer: Snake | null) {
   s.alive = false;
   s.boosting = false;
 
-  // Death drop: the snake's accumulated mass (length plus anything it had eaten
-  // but not yet digested) becomes a cluster of BIG orbs laid along its body.
-  // Fewer, larger orbs than before => easy to spot from a distance; the count is
-  // capped so very long snakes concentrate value into the orbs instead of
-  // flooding the renderer/network with thousands of entities.
-  const mass = (s.length + s.growth) * CFG.deathOrbShare;
-  const count = Math.max(CFG.deathOrbMin, Math.min(CFG.deathOrbMax, Math.round(s.body.length / 3)));
-  const value = mass / count;
-  const bodyR = snakeRadius(s.length);
-  const orbR = Math.min(CFG.deathOrbMaxRadius, CFG.deathOrbBaseRadius + Math.sqrt(value) * 4);
-  const last = s.body.length - 1;
-  for (let i = 0; i < count; i++) {
-    const p = s.body[count === 1 ? 0 : Math.round((i * last) / (count - 1))]!;
-    addOrb(
-      state,
-      p.x + (rand(state) - 0.5) * bodyR * 1.8,
-      p.y + (rand(state) - 0.5) * bodyR * 1.8,
-      value,
-      (s.hue + (rand(state) - 0.5) * 40 + 360) % 360,
-      orbR * (0.85 + rand(state) * 0.3),
-      "death",
-    );
-  }
+  dropSnakeFood(state, s);
   s.growth = 0;
   if (killer) {
     killer.kills++;

@@ -96,7 +96,7 @@ export function thinkBots(state: GameState, grids: WorldGrids) {
           py = h.y + Math.sin(a) * look * k;
         if (Math.hypot(px, py) > state.worldRadius - r * 2) return true;
         let hit = false;
-        gridQuery(grids.bodies, px, py, r * 2.2, (v) => {
+        gridQuery(grids.bodies, px, py, r + snakeRadius(CFG.maxSegments), (v) => {
           const si = Math.floor(v / 4096),
             seg = v % 4096;
           if (si === idx && seg < 25) return false;

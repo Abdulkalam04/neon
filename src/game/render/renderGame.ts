@@ -210,19 +210,17 @@ export function renderGame(
   const t = opts.time;
   const low = !profile.glow;
   const orbScale = orbScreenScale(cam.zoom, cam.baseZoom);
-  // Always able to show a whole death drop (CFG.deathOrbMax), regardless of quality tier.
-  const deathLimit = CFG.deathOrbMax;
   visibleNormalOrbs.length = 0;
   visibleDeathOrbs.length = 0;
   for (let i = 0; i < state.orbs.length; i++) {
     const o = state.orbs[i]!;
     if (o.kind === "death") {
+      const cullMargin = Math.max(o.r * 4, 22 / cam.zoom);
       if (
-        visibleDeathOrbs.length < deathLimit &&
-        o.x >= left - o.r * 4 &&
-        o.x <= right + o.r * 4 &&
-        o.y >= top - o.r * 4 &&
-        o.y <= bottom + o.r * 4
+        o.x >= left - cullMargin &&
+        o.x <= right + cullMargin &&
+        o.y >= top - cullMargin &&
+        o.y <= bottom + cullMargin
       ) {
         visibleDeathOrbs.push(o);
       }
@@ -236,7 +234,6 @@ export function renderGame(
       visibleNormalOrbs.push(o);
     }
   }
-  const deathBudget = visibleDeathOrbs.length;
   // Death drops must not eat the ordinary-food budget, or food vanishes after every kill.
   const normalBudget = profile.maxParticles;
   for (let i = 0; i < Math.min(normalBudget, visibleNormalOrbs.length); i++) {
@@ -252,12 +249,7 @@ export function renderGame(
       ctx.drawImage(orbSprite(o.hue), o.x - s / 2, o.y - s / 2, s, s);
     }
   }
-  // Death drops: bigger, brighter, golden-ringed and beaconing so a fresh kill is
-  // recognisable from across the screen (and on the minimap).
-  for (let i = 0; i < deathBudget; i++)
-    drawDeathOrb(ctx, visibleDeathOrbs[i]!, state.tick, t, low, orbScale, cam.zoom);
   visibleNormalOrbs.length = 0;
-  visibleDeathOrbs.length = 0;
   ctx.restore();
 
   // Snakes (player last so it's on top).
@@ -327,6 +319,15 @@ export function renderGame(
     snakeDrawOptions.glow = profile.glow;
     drawSnake(ctx, renderSkin, ptsBuffer, snakeDrawOptions);
   }
+
+  // Keep the full death drop visible even where it overlaps a living snake.
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (let i = 0; i < visibleDeathOrbs.length; i++)
+    drawDeathOrb(ctx, visibleDeathOrbs[i]!, state.tick, t, low, orbScale, cam.zoom);
+  ctx.restore();
+  visibleDeathOrbs.length = 0;
+
   if (boostingPlayer) {
     const head = boostingPlayer.body[0]!;
     ctx.save();
@@ -500,10 +501,14 @@ const easeOutBack = (x: number) => {
   return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
 };
 
+export function deathOrbOpacity(secondsRemaining: number): number {
+  return Math.max(0, Math.min(1, secondsRemaining / 8));
+}
+
 /**
  * One death-drop orb. Layers (all additive): wide soft beacon, hue-tinted glow
  * sprite, white-hot core, pulsing golden ring and a slowly spinning sparkle.
- * Pops in with an overshoot when it spawns and flickers out before it expires.
+ * Pops in with an overshoot when it spawns and fades smoothly before it expires.
  */
 function drawDeathOrb(
   ctx: CanvasRenderingContext2D,
@@ -517,7 +522,7 @@ function drawDeathOrb(
   const age = (tick - (o.born ?? tick)) / TICKS_PER_SEC;
   const pop = age < 0.45 ? Math.max(0, easeOutBack(age / 0.45)) : 1;
   const left = (CFG.deathOrbLifeTicks - (tick - (o.born ?? tick))) / TICKS_PER_SEC;
-  const fade = left < 8 ? (Math.sin(t / 90) > -0.2 ? Math.max(0.15, left / 8) : 0.25) : 1;
+  const fade = deathOrbOpacity(left);
   const pulse = 1 + 0.12 * Math.sin(t / 260 + o.id * 0.7);
   const screenRadius = Math.min(14, o.r * orbScale * zoom * pop * pulse);
   const r = Math.max(7, screenRadius) / zoom;

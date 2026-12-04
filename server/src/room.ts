@@ -1,15 +1,12 @@
 import type { WebSocket } from "ws";
 import {
   addPlayerSnake,
-  CFG,
   createGame,
   DT,
+  dropSnakeFood,
   removeSnake,
-  snakeRadius,
   update,
 } from "../../src/game/core";
-import { addOrb } from "../../src/game/core/state";
-import { rand } from "../../src/game/core/rng";
 import type { GameEvent, GameState, Inputs, PlayerInput } from "../../src/game/core/types";
 import type { NetSnapshot, NetSnake, SnakeSkin } from "../../src/game/net/types";
 import type { ServerMessage } from "../../shared/protocol";
@@ -185,30 +182,7 @@ export class Room {
   private dropDisconnectedSnakeFood(snakeId: number): void {
     const snake = this.state.snakes.find((candidate) => candidate.id === snakeId);
     if (!snake?.alive || snake.body.length === 0) return;
-
-    const count = Math.max(
-      CFG.deathOrbMin,
-      Math.min(CFG.deathOrbMax, Math.round(snake.body.length / 3)),
-    );
-    const value = ((snake.length + snake.growth) * CFG.deathOrbShare) / count;
-    const bodyRadius = snakeRadius(snake.length);
-    const orbRadius = Math.min(
-      CFG.deathOrbMaxRadius,
-      CFG.deathOrbBaseRadius + Math.sqrt(value) * 4,
-    );
-    const last = snake.body.length - 1;
-    for (let i = 0; i < count; i++) {
-      const point = snake.body[count === 1 ? 0 : Math.round((i * last) / (count - 1))]!;
-      addOrb(
-        this.state,
-        point.x + (rand(this.state) - 0.5) * bodyRadius * 1.8,
-        point.y + (rand(this.state) - 0.5) * bodyRadius * 1.8,
-        value,
-        (snake.hue + (rand(this.state) - 0.5) * 40 + 360) % 360,
-        orbRadius * (0.85 + rand(this.state) * 0.3),
-        "death",
-      );
-    }
+    dropSnakeFood(this.state, snake);
   }
 
   private broadcastSnapshots(): void {

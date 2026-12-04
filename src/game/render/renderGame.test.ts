@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DT, createGame, update } from "@/game/core";
-import { orbScreenScale } from "./renderGame";
+import { deathOrbOpacity, orbScreenScale } from "./renderGame";
 
 describe("orb rendering scale", () => {
   it("keeps starting zoom unchanged and compensates larger zoom-outs up to the cap", () => {
@@ -12,6 +12,18 @@ describe("orb rendering scale", () => {
   it("uses the current screen's base zoom as the reference", () => {
     expect(orbScreenScale(0.6, 0.9)).toBe(1.5);
     expect(orbScreenScale(0.9, 0.9)).toBe(1);
+  });
+});
+
+describe("death orb opacity", () => {
+  it("fades steadily during the final eight seconds without blinking", () => {
+    const opacity = [8, 6, 4, 2, 0].map(deathOrbOpacity);
+    expect(opacity).toEqual([1, 0.75, 0.5, 0.25, 0]);
+    for (let i = 1; i < opacity.length; i++) {
+      expect(opacity[i]!).toBeLessThanOrEqual(opacity[i - 1]!);
+    }
+    expect(deathOrbOpacity(-1)).toBe(0);
+    expect(deathOrbOpacity(12)).toBe(1);
   });
 });
 

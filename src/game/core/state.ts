@@ -201,6 +201,54 @@ export function addOrb(
   return orb;
 }
 
+export function dropSnakeFood(state: GameState, snake: Snake): void {
+  if (snake.body.length === 0) return;
+
+  const mass = (snake.length + snake.growth) * CFG.deathOrbShare;
+  const count = Math.max(
+    CFG.deathOrbMin,
+    Math.min(CFG.deathOrbMax, Math.round(snake.body.length / 3)),
+  );
+  const value = mass / count;
+  const baseRadius = Math.min(CFG.deathOrbMaxRadius, CFG.deathOrbBaseRadius + Math.sqrt(value) * 4);
+  const occupied = state.orbs.filter((orb) => orb.kind === "death");
+  const last = snake.body.length - 1;
+  const directions = 16;
+
+  for (let i = 0; i < count; i++) {
+    const point = snake.body[count === 1 ? 0 : Math.round((i * last) / (count - 1))]!;
+    const radius = baseRadius * (0.85 + rand(state) * 0.3);
+    const hue = (snake.hue + (rand(state) - 0.5) * 40 + 360) % 360;
+    const phase = rand(state) * Math.PI * 2;
+    const ringSpacing = radius + CFG.deathOrbMaxRadius + 4;
+    let x = point.x;
+    let y = point.y;
+    let placed = false;
+
+    for (let ring = 0; !placed; ring++) {
+      const offset = ring * ringSpacing;
+      const samples = ring === 0 ? 1 : directions;
+      for (let direction = 0; direction < samples; direction++) {
+        const angle = phase + (direction * Math.PI * 2) / directions;
+        const candidateX = point.x + Math.cos(angle) * offset;
+        const candidateY = point.y + Math.sin(angle) * offset;
+        const overlaps = occupied.some((orb) => {
+          const minDistance = radius + orb.r + 4;
+          return (orb.x - candidateX) ** 2 + (orb.y - candidateY) ** 2 < minDistance ** 2;
+        });
+        if (overlaps) continue;
+        x = candidateX;
+        y = candidateY;
+        placed = true;
+        break;
+      }
+    }
+
+    const orb = addOrb(state, x, y, value, hue, radius, "death");
+    occupied.push(orb);
+  }
+}
+
 export function spawnFood(state: GameState) {
   const p = randomPointInWorld(state, 0.97);
   const value = randRange(state, 0.2, 1);
