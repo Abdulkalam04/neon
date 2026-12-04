@@ -5,9 +5,25 @@ export interface Vec {
   y: number;
 }
 
+export type BotMode = "food" | "hunt" | "flee" | "wall" | "wander" | "escape";
+
 export interface BotBrain {
   targetAngle: number;
   boost: boolean;
+  /** What the bot decided to do on its last think (debug / tests). */
+  mode?: BotMode | undefined;
+  /** Snake currently being hunted (sticky for a while so bots commit). */
+  targetId?: number | undefined;
+  huntUntil?: number | undefined;
+  /** Anti-circling bookkeeping: heading change accumulated over a window. */
+  turnAcc?: number | undefined;
+  lastAngle?: number | undefined;
+  windowStart?: number | undefined;
+  windowX?: number | undefined;
+  windowY?: number | undefined;
+  escapeUntil?: number | undefined;
+  escapeAngle?: number | undefined;
+  wander?: number | undefined;
 }
 
 export interface Snake {
@@ -53,6 +69,11 @@ export type GameEvent =
       snakeId: number;
       /** Name of the snake that died (for the kill feed). */
       victimName: string;
+      /** Where the head was, the victim's hue and final length (death burst, stats). */
+      x: number;
+      y: number;
+      hue: number;
+      length: number;
       killerId: number | null;
       killerName: string | null;
       isPlayer: boolean;

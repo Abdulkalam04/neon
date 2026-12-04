@@ -721,3 +721,32 @@
   letter-spacing: 0.35em;
   text-transform: uppercase;
 }
+
+/* Kill feed ------------------------------------------------------------ */
+.kill-feed-item {
+  display: flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 0.4rem;
+  border-radius: 0.5rem;
+  background: color-mix(in oklab, var(--background) 70%, transparent);
+  padding: 0.15rem 0.55rem;
+  font-size: 0.75rem;
+  color: var(--foreground);
+  animation: kill-feed-in 220ms ease-out;
+}
+.kill-feed-item.is-mine {
+  border: 1px solid color-mix(in oklab, var(--neon-lime) 55%, transparent);
+  color: var(--neon-lime);
+}
+@keyframes kill-feed-in {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kill-feed-item {
+    animation: none;
+  }
+}

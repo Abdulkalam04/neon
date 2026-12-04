@@ -8,6 +8,8 @@ import {
   type Vec,
 } from "@/game/core";
 import { gridQueryRect } from "@/game/core/grid";
+import { isShielded } from "@/game/core/motion";
+import { drawEffects, type Effects } from "./effects";
 import { getOrbIndex } from "@/game/core/orbIndex";
 import {
   drawSnake,
@@ -23,6 +25,9 @@ import { baseZoomFor, growthZoomFactor } from "@/game/client/viewport";
 // Reusable scratch buffer for downsampled body points — avoids a new array allocation
 // every frame per visible snake. Cleared and refilled in renderGame().
 const ptsBuffer: Vec[] = [];
+/** Pooled points for the waved body (render-only copies; physics bodies are untouched). */
+const wavePool: Vec[] = [];
+const wavedBuffer: Vec[] = [];
 const orderedSnakes: Snake[] = [];
 const visibleNormalOrbs: Orb[] = [];
 const visibleDeathOrbs: Orb[] = [];
@@ -170,6 +175,81 @@ export interface RenderOptions {
   /** 0..1 screen shake strength. */
   shake?: number;
   floaters?: Floater[];
+  /** Eat pops / death bursts. */
+  effects?: Effects;
+}
+
+/** Hex floor cell size (world units) and the far parallax layer's. */
+export const HEX_SIZE = 64;
+const FAR_HEX_SIZE = 190;
+const FAR_PARALLAX = 0.45;
+/** Body wave amplitude as a fraction of the radius (kept small: hits use the real body). */
+export const WAVE_AMPLITUDE = 0.12;
+/** Within this distance of the wall the edge warning shows. */
+export const EDGE_WARNING_DISTANCE = 320;
+
+/**
+ * Appends the outline of a pointy-top hex grid covering [l, r] x [t, b] to the
+ * current path. Each hex contributes three edges; neighbours supply the rest,
+ * so every edge is drawn once.
+ */
+export function traceHexGrid(
+  ctx: Pick<CanvasRenderingContext2D, "moveTo" | "lineTo">,
+  size: number,
+  l: number,
+  t: number,
+  r: number,
+  b: number,
+): number {
+  const w = Math.sqrt(3) * size;
+  const rowH = size * 1.5;
+  const row0 = Math.floor(t / rowH) - 1;
+  const row1 = Math.ceil(b / rowH) + 1;
+  const col0 = Math.floor(l / w) - 1;
+  const col1 = Math.ceil(r / w) + 1;
+  let cells = 0;
+  for (let row = row0; row <= row1; row++) {
+    const cy = row * rowH;
+    const off = row & 1 ? w / 2 : 0;
+    for (let col = col0; col <= col1; col++) {
+      const cx = col * w + off;
+      // top vertex -> upper-right -> lower-right -> bottom
+      ctx.moveTo(cx, cy - size);
+      ctx.lineTo(cx + w / 2, cy - size / 2);
+      ctx.lineTo(cx + w / 2, cy + size / 2);
+      ctx.lineTo(cx, cy + size);
+      cells++;
+    }
+  }
+  return cells;
+}
+
+/**
+ * Render-only copy of a (downsampled) body with a gentle travelling wave
+ * perpendicular to the body. Zero at the head (eyes stay steady) and tapering
+ * towards the tail.
+ */
+export function wavyBody(points: readonly Vec[], radius: number, time: number, out: Vec[]): Vec[] {
+  const n = points.length;
+  out.length = 0;
+  const amp = radius * WAVE_AMPLITUDE;
+  for (let i = 0; i < n; i++) {
+    const p = wavePool[i] ?? (wavePool[i] = { x: 0, y: 0 });
+    const cur = points[i]!;
+    const prev = points[Math.max(0, i - 1)]!;
+    const next = points[Math.min(n - 1, i + 1)]!;
+    let dx = prev.x - next.x;
+    let dy = prev.y - next.y;
+    const len = Math.hypot(dx, dy) || 1;
+    dx /= len;
+    dy /= len;
+    const ramp = Math.min(1, i / 6) * (1 - (i / n) * 0.5);
+    const off = Math.sin(i * 0.55 - time * 0.006) * amp * ramp;
+    p.x = cur.x - dy * off;
+    p.y = cur.y + dx * off;
+    out.push(p);
+  }
+  return out;
 }
 
 export interface Floater {
@@ -215,27 +295,33 @@ export function renderGame(
   ctx.fillStyle = getArenaGradients(ctx, R).floor;
   ctx.fill();
   ctx.clip();
-  ctx.strokeStyle = "rgba(34,228,255,0.055)";
-  ctx.lineWidth = 1 / cam.zoom;
-  const step = 80;
-  ctx.beginPath();
-  for (let x = Math.floor(left / step) * step; x < right; x += step) {
-    ctx.moveTo(x, top);
-    ctx.lineTo(x, bottom);
-  }
-  for (let y = Math.floor(top / step) * step; y < bottom; y += step) {
-    ctx.moveTo(left, y);
-    ctx.lineTo(right, y);
-  }
-  ctx.stroke();
+  // Far hex layer: moves at FAR_PARALLAX of the camera speed, so the floor
+  // reads as having depth.
   {
-    ctx.fillStyle = "rgba(255,255,255,0.16)";
-    for (let x = Math.floor(left / 120) * 120; x < right; x += 120)
-      for (let y = Math.floor(top / 120) * 120; y < bottom; y += 120) {
-        ctx.beginPath();
-        ctx.arc(x + 40, y + 24, 1, 0, Math.PI * 2);
-        ctx.fill();
-      }
+    const k = 1 - FAR_PARALLAX;
+    ctx.save();
+    ctx.translate(cam.x * k, cam.y * k);
+    ctx.strokeStyle = "rgba(120,90,255,0.07)";
+    ctx.lineWidth = 2 / cam.zoom;
+    ctx.beginPath();
+    traceHexGrid(
+      ctx,
+      FAR_HEX_SIZE,
+      left - cam.x * k,
+      top - cam.y * k,
+      right - cam.x * k,
+      bottom - cam.y * k,
+    );
+    ctx.stroke();
+    ctx.restore();
+  }
+  // Near hex floor (world-locked). Skipped when cells would be smaller than ~10 px.
+  if (HEX_SIZE * cam.zoom > 10) {
+    ctx.strokeStyle = "rgba(34,228,255,0.075)";
+    ctx.lineWidth = 1.2 / cam.zoom;
+    ctx.beginPath();
+    traceHexGrid(ctx, HEX_SIZE, left, top, right, bottom);
+    ctx.stroke();
   }
   {
     ctx.fillStyle = "rgba(130,210,255,0.2)";
@@ -256,14 +342,19 @@ export function renderGame(
   ctx.beginPath();
   ctx.arc(0, 0, R, 0, Math.PI * 2);
   ctx.fill();
-  ctx.strokeStyle = "rgba(255,43,214,0.8)";
-  ctx.lineWidth = 5;
-  ctx.setLineDash([18, 14]);
-  ctx.lineDashOffset = -opts.time * 0.025;
+  // Red glowing wall: wide soft halo + bright core, gently pulsing.
+  const pulse = 0.75 + 0.25 * Math.sin(opts.time * 0.004);
   ctx.beginPath();
   ctx.arc(0, 0, R, 0, Math.PI * 2);
+  ctx.strokeStyle = `rgba(255,40,70,${0.18 * pulse})`;
+  ctx.lineWidth = Math.max(28, 18 / cam.zoom);
   ctx.stroke();
-  ctx.setLineDash([]);
+  ctx.strokeStyle = `rgba(255,60,90,${0.4 * pulse})`;
+  ctx.lineWidth = Math.max(12, 8 / cam.zoom);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,190,200,0.95)";
+  ctx.lineWidth = Math.max(3, 2 / cam.zoom);
+  ctx.stroke();
   ctx.restore();
 
   // Food: EVERY orb in the viewport (+ margin) is drawn, above the floor and
@@ -329,12 +420,19 @@ export function renderGame(
     const sk = s.isPlayer ? opts.playerSkin : botSkin(s);
     snakeDrawOptions.radius = r;
     snakeDrawOptions.time = t;
-    snakeDrawOptions.lookAt = s.isPlayer ? opts.mouseWorld : null;
+    // Eyes look where the snake is going (movement direction).
+    snakeDrawOptions.lookAt = null;
     snakeDrawOptions.boosting = s.boosting;
     snakeDrawOptions.glow = true;
     snakeDrawOptions.particles = profile.boostParticles;
-    drawSnake(ctx, sk, ptsBuffer, snakeDrawOptions);
+    // Spawn shield: blink while the snake can't be killed / kill.
+    const shielded = isShielded(s, state.tick);
+    if (shielded) ctx.globalAlpha = 0.45 + 0.35 * (0.5 + 0.5 * Math.sin(t * 0.025));
+    drawSnake(ctx, sk, wavyBody(ptsBuffer, r, t + s.id * 97, wavedBuffer), snakeDrawOptions);
+    if (shielded) ctx.globalAlpha = 1;
   }
+
+  if (opts.effects) drawEffects(ctx, opts.effects, t, cam.zoom);
 
   if (boostingPlayer) {
     const head = boostingPlayer.body[0]!;
@@ -401,16 +499,18 @@ export function renderGame(
   const player = findPlayerSnake(state);
   if (player?.alive) {
     const distance = R - Math.hypot(player.body[0]!.x, player.body[0]!.y);
-    if (distance < 250) {
-      const dangerAlpha = Math.min(0.24, (250 - distance) / 850);
+    if (distance < EDGE_WARNING_DISTANCE) {
+      const strength = Math.min(1, (EDGE_WARNING_DISTANCE - distance) / EDGE_WARNING_DISTANCE);
+      const blink = 0.7 + 0.3 * Math.sin(opts.time * 0.012);
       ctx.fillStyle = getVignetteGradient(ctx, w, h);
-      ctx.globalAlpha = dangerAlpha / 0.24;
+      ctx.globalAlpha = Math.min(1, strength * 1.4) * blink;
       ctx.fillRect(0, 0, w, h);
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = "#ff789c";
-      ctx.font = "700 12px 'Chakra Petch', sans-serif";
+      ctx.globalAlpha = 0.6 + 0.4 * strength;
+      ctx.fillStyle = "#ff5a6e";
+      ctx.font = "700 14px 'Audiowide', sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("DANGER ZONE", w / 2, h - 24);
+      ctx.fillText("⚠ ARENA EDGE", w / 2, h * 0.2);
+      ctx.globalAlpha = 1;
     }
   }
 
@@ -448,7 +548,7 @@ function getArenaGradients(ctx: CanvasRenderingContext2D, radius: number): Arena
   const danger = ctx.createRadialGradient(0, 0, Math.max(0, radius - 300), 0, 0, radius);
   danger.addColorStop(0, "rgba(255,30,110,0)");
   danger.addColorStop(0.86, "rgba(255,30,110,0)");
-  danger.addColorStop(1, "rgba(255,30,110,0.28)");
+  danger.addColorStop(1, "rgba(255,30,60,0.32)");
   const gradients = { radius, floor, danger };
   arenaGradientCache.set(ctx, gradients);
   return gradients;
@@ -466,7 +566,7 @@ function getVignetteGradient(ctx: CanvasRenderingContext2D, width: number, heigh
     Math.max(width, height) * 0.72,
   );
   gradient.addColorStop(0.65, "rgba(255,24,90,0)");
-  gradient.addColorStop(1, "rgba(255,24,90,0.24)");
+  gradient.addColorStop(1, "rgba(255,24,60,0.34)");
   vignetteCache.set(ctx, { width, height, gradient });
   return gradient;
 }
@@ -726,7 +826,7 @@ function drawMinimap(ctx: CanvasRenderingContext2D, state: GameState, cam: Camer
   const k = size / 2 / state.worldRadius;
   ctx.save();
   ctx.fillStyle = "rgba(10,14,32,0.7)";
-  ctx.strokeStyle = "rgba(255,43,214,0.6)";
+  ctx.strokeStyle = "rgba(255,60,90,0.75)"; // red rim = the arena wall
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.arc(cx, cy, size / 2, 0, Math.PI * 2);
@@ -746,13 +846,14 @@ function drawMinimap(ctx: CanvasRenderingContext2D, state: GameState, cam: Camer
   for (const s of state.snakes) {
     if (!s.alive) continue;
     const hd = s.body[0]!;
-    if (!s.isPlayer && mh && Math.hypot(hd.x - mh.x, hd.y - mh.y) > 1600) continue;
-    ctx.fillStyle = s.isPlayer ? "#ffffff" : `hsl(${s.hue} 90% 60%)`;
+    const mine = s.id === state.playerId;
+    if (!mine && mh && Math.hypot(hd.x - mh.x, hd.y - mh.y) > 1600) continue;
+    ctx.fillStyle = mine ? "#ffffff" : `hsl(${s.hue} 90% 60%)`;
     ctx.beginPath();
     ctx.arc(
       cx + hd.x * k,
       cy + hd.y * k,
-      s.isPlayer ? 3.5 : 1.8 + Math.min(3, s.length / 150),
+      mine ? 3.5 : 1.8 + Math.min(3, s.length / 150),
       0,
       Math.PI * 2,
     );

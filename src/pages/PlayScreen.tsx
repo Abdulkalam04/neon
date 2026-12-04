@@ -72,6 +72,7 @@ import {
 import { Joystick } from "@/components/Joystick";
 import {
   BoostMeter,
+  KillFeed,
   DeathScreen,
   Leaderboard,
   Overlay,
@@ -102,7 +103,9 @@ import {
 } from "@/lib/pauseState";
 import { clearPlayFlow, currentStorage, readPlayFlow, writePlayFlow } from "@/lib/appPersistence";
 import { reducePlayFlow, restorePlayFlow, type PlayMode } from "@/game/flow/playFlow";
-import { pushKillFeed, type KillFeedEntry } from "@/game/flow/killFeed";
+import { pushKillFeed, visibleKillFeed, type KillFeedEntry } from "@/game/flow/killFeed";
+import { buildHud, createHudScratch, score, type HudScratch } from "@/game/flow/hud";
+import { createEffects, spawnDeathBurst, spawnEatPop } from "@/game/render/effects";
 
 type Mode = PlayMode;
 
@@ -127,22 +130,9 @@ const DIFFS: { id: Difficulty; label: string; desc: string; glow: string }[] = [
   { id: "hard", label: "Hard", desc: "25 ruthless hunters", glow: "glow-magenta" },
 ];
 
-const score = (len: number) => Math.floor(len * 10);
 function findSnakeById<T extends { id: number }>(snakes: readonly T[], id: number) {
   for (const snake of snakes) if (snake.id === id) return snake;
   return undefined;
-}
-
-interface HudScratch {
-  topSnakes: Snake[];
-  rows: HudData["rows"];
-  rowPool: HudData["rows"];
-}
-
-function createHudScratch(): HudScratch {
-  const rowPool: HudData["rows"] = [];
-  for (let i = 0; i < 10; i++) rowPool.push({ id: 0, name: "", score: 0, me: false });
-  return { topSnakes: [], rows: [], rowPool };
 }
 
 function updateHudSnapshot(
@@ -151,61 +141,7 @@ function updateHudSnapshot(
   hudRef: { current: HudData | null },
   scratch: HudScratch,
 ) {
-  const { topSnakes, rows, rowPool } = scratch;
-  topSnakes.length = 0;
-  rows.length = 0;
-
-  let total = 0;
-  let rank = 1;
-  let passedPlayer = false;
-  for (const snake of state.snakes) {
-    if (!snake.alive) continue;
-    total++;
-
-    if (snake === player) passedPlayer = true;
-    else if (passedPlayer ? snake.length > player.length : snake.length >= player.length) rank++;
-
-    let insertAt = 0;
-    while (insertAt < topSnakes.length && topSnakes[insertAt]!.length >= snake.length) {
-      insertAt++;
-    }
-    if (insertAt >= 10) continue;
-    const nextLength = Math.min(topSnakes.length + 1, 10);
-    topSnakes.length = nextLength;
-    for (let i = nextLength - 1; i > insertAt; i--) topSnakes[i] = topSnakes[i - 1]!;
-    topSnakes[insertAt] = snake;
-  }
-
-  rows.length = topSnakes.length;
-  for (let i = 0; i < topSnakes.length; i++) {
-    const snake = topSnakes[i]!;
-    const row = rowPool[i]!;
-    row.id = snake.id;
-    row.name = snake.name;
-    row.score = score(snake.length);
-    row.me = snake.isPlayer;
-    rows[i] = row;
-  }
-
-  const hud = hudRef.current ?? {
-    rows,
-    score: 0,
-    rank: 0,
-    total: 0,
-    kills: 0,
-    boosting: false,
-    canBoost: false,
-    fuel: 0,
-  };
-  hud.rows = rows;
-  hud.score = score(player.length);
-  hud.rank = rank;
-  hud.total = total;
-  hud.kills = player.kills;
-  hud.boosting = player.boosting;
-  hud.canBoost = player.length > CFG.minBoostLength;
-  hud.fuel = Math.max(0, Math.min(1, (player.length - CFG.minBoostLength) / 60));
-  hudRef.current = hud;
+  hudRef.current = buildHud(state, player, scratch);
 }
 
 const floaterPool: Floater[] = [];
@@ -591,6 +527,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
 
     let appActive = live.current.appActive;
     const floaters: Floater[] = [];
+    const effects = createEffects();
     const renderOptions: RenderOptions = {
       time: 0,
       playerSkin: live.current.skin,
@@ -598,6 +535,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       profile: live.current.profile,
       shake: 0,
       floaters,
+      effects,
     };
     let shake = 0;
     let best = 0;
@@ -649,24 +587,30 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         }
         for (const e of state.events) {
           if (e.type === "eat") {
+            // Only the player's own meals pop, float a "+N" and make a sound
+            // (bots eat constantly; that used to spam floaters and audio).
+            if (e.snakeId !== state.playerId) continue;
             floaters.push(
               acquireFloater(e.x, e.y, `+${Math.max(1, Math.round(e.value * 10))}`, gameTime),
             );
+            spawnEatPop(effects, e.x, e.y, e.hue, gameTime, live.current.profile);
             if (live.current.appActive) playEat();
-            if (e.value >= 5 && e.snakeId === state.playerId) {
-              if (live.current.vibrationEnabled) void vibrate("big-eat").catch(console.error);
+            if (e.value >= 5 && live.current.vibrationEnabled) {
+              void vibrate("big-eat").catch(console.error);
             }
           } else if (e.type === "death") {
             pushKillFeed(killFeedRef, e, state.playerId);
+            spawnDeathBurst(effects, e.x, e.y, e.hue, e.length, gameTime, live.current.profile);
             if (e.isPlayer && e.snakeId === state.playerId && !dead) {
               dead = true;
               inp.boost = false; // reset boost on death
-              shake = 1;
+              shake = 0.7;
               if (live.current.appActive) playDeath();
               if (live.current.vibrationEnabled) void vibrate("death").catch(console.error);
               const stats: DeathStats = {
                 killedBy: e.killerName,
-                finalScore: score(player.length),
+                finalLength: e.length,
+                finalScore: score(e.length),
                 rank: hudRef.current?.rank ?? 0,
                 bestScore: score(best),
                 seconds: aliveTicks / TICK_RATE,
@@ -797,6 +741,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     let appActive = live.current.appActive;
     const buffer: TimedSnapshot[] = [];
     const floaters: Floater[] = [];
+    const effects = createEffects();
     const renderOptions: RenderOptions = {
       time: 0,
       playerSkin: live.current.skin,
@@ -804,6 +749,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       profile: live.current.profile,
       shake: 0,
       floaters,
+      effects,
     };
     let shake = 0,
       best = 0,
@@ -828,20 +774,23 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       for (const e of snap.events) {
         if (e.type === "eat" && e.snakeId === snap.youId) {
           floaters.push(acquireFloater(e.x, e.y, `+${Math.max(1, Math.round(e.value * 10))}`, now));
+          spawnEatPop(effects, e.x, e.y, e.hue, now, live.current.profile);
           if (live.current.appActive) playEat();
           if (live.current.vibrationEnabled && e.value >= 5)
             void vibrate("big-eat").catch(console.error);
         } else if (e.type === "death") {
           pushKillFeed(killFeedRef, e, snap.youId);
+          spawnDeathBurst(effects, e.x, e.y, e.hue, e.length, now, live.current.profile);
           if (e.snakeId === snap.youId && !dead) {
             dead = true;
             inp.boost = false; // reset boost on death
-            shake = 1;
+            shake = 0.7;
             if (live.current.appActive) playDeath();
             if (live.current.vibrationEnabled) void vibrate("death").catch(console.error);
             const stats: DeathStats = {
               killedBy: e.killerName,
-              finalScore: score(me?.length ?? 0),
+              finalLength: e.length,
+              finalScore: score(e.length),
               rank: hudRef.current?.rank ?? 0,
               bestScore: score(best),
               seconds: (now - startedAt) / 1000,
@@ -1189,6 +1138,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         showPerformance={phase === "playing" || (mode === "ai" && paused)}
         showFps={showFps}
         runtimeRef={live}
+        killFeedRef={killFeedRef}
       />
       <ConnectionStatusOverlay
         mode={mode}
@@ -1573,6 +1523,7 @@ const LiveGameHud = memo(function LiveGameHud({
   showHud,
   showPerformance,
   showFps,
+  killFeedRef,
 }: {
   hudRef: { current: HudData | null };
   fpsRef: { current: number };
@@ -1586,9 +1537,11 @@ const LiveGameHud = memo(function LiveGameHud({
   showHud: boolean;
   showPerformance: boolean;
   showFps: boolean;
+  killFeedRef: { current: KillFeedEntry[] };
 }) {
   const [, refresh] = useState(0);
-  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  // Leaderboard is part of the HUD; the toggle only hides it on request.
+  const [leaderboardOpen, setLeaderboardOpen] = useState(true);
 
   useEffect(() => {
     if (!showHud && !showPerformance) return;
@@ -1607,6 +1560,9 @@ const LiveGameHud = memo(function LiveGameHud({
             {mode === "online" && (
               <PingBadge ping={pingRef.current} status={netStatusRef.current} />
             )}
+            <div className="max-w-[46vw] sm:max-w-xs">
+              <KillFeed entries={visibleKillFeed(killFeedRef.current, performance.now())} />
+            </div>
           </div>
           <button
             type="button"
@@ -1645,7 +1601,7 @@ const LiveGameHud = memo(function LiveGameHud({
               id="game-leaderboard"
               className="pointer-events-none absolute inset-safe-right z-20 mt-[13.5rem]"
             >
-              <Leaderboard rows={hud.rows} />
+              <Leaderboard rows={hud.rows} myRow={hud.myRow} />
             </div>
           )}
           <div className="pointer-events-none absolute inset-safe-right z-10 bottom-[calc(6rem+env(safe-area-inset-bottom))]">

@@ -57,15 +57,53 @@ export interface DifficultyProfile {
   think: number;
   aggression: number;
   huntRange: number;
+  /** Chance per think to notice a bigger snake nearby and flee from it. */
+  caution: number;
+  fleeRange: number;
+  /** Chance per think to boost when a boost would help (chase, flee, big food). */
+  boostChance: number;
   /** Look-ahead distance in body radii. */
   look: number;
   boost: boolean;
 }
 
 export const DIFFICULTY: Record<Difficulty, DifficultyProfile> = {
-  easy: { bots: 15, turn: 0.7, think: 18, aggression: 0.05, huntRange: 400, look: 5, boost: false },
-  normal: { bots: 20, turn: 0.9, think: 10, aggression: 0.2, huntRange: 650, look: 7, boost: true },
-  hard: { bots: 25, turn: 1.05, think: 5, aggression: 0.45, huntRange: 950, look: 9, boost: true },
+  easy: {
+    bots: 15,
+    turn: 0.7,
+    think: 18,
+    aggression: 0.08,
+    huntRange: 420,
+    caution: 0.35,
+    fleeRange: 260,
+    boostChance: 0.05,
+    look: 5,
+    boost: true,
+  },
+  normal: {
+    bots: 20,
+    turn: 0.9,
+    think: 10,
+    aggression: 0.25,
+    huntRange: 650,
+    caution: 0.65,
+    fleeRange: 340,
+    boostChance: 0.3,
+    look: 7,
+    boost: true,
+  },
+  hard: {
+    bots: 25,
+    turn: 1.05,
+    think: 5,
+    aggression: 0.5,
+    huntRange: 950,
+    caution: 0.9,
+    fleeRange: 420,
+    boostChance: 0.6,
+    look: 9,
+    boost: true,
+  },
 };
 
 /**
