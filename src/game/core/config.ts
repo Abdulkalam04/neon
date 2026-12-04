@@ -40,7 +40,15 @@ export const CFG = {
   maxSegments: 3000,
   gridCell: 120,
   respawnDelayTicks: 180,
+  /** Freshly spawned snakes are shielded (can't die from / can't kill with bodies) for 1.5 s. */
+  spawnShieldTicks: 90,
 };
+
+/** Grid payload for body segments is `snakeIndex * SEGMENT_STRIDE + segmentIndex`. */
+export const SEGMENT_STRIDE = 4096;
+if (CFG.maxSegments >= SEGMENT_STRIDE) {
+  throw new Error("CFG.maxSegments must stay below SEGMENT_STRIDE for grid payload packing");
+}
 
 export interface DifficultyProfile {
   bots: number;
@@ -68,6 +76,27 @@ export const DIFFICULTY: Record<Difficulty, DifficultyProfile> = {
 export const snakeRadius = (length: number) =>
   Math.min(90, 11.6 + 0.9 * Math.pow(Math.max(length - 20, 0), 0.6));
 export const segmentSpacing = (radius: number) => radius * 0.45;
+
+/*
+ * Body shape shared by the renderer (drawSnake) and the collision code, so a
+ * hit happens exactly where bodies visibly touch.
+ */
+/** How much thinner the tail is than the neck (0.35 => tail is 65% of full width). */
+export const BODY_TAPER = 0.35;
+/** The head is drawn a bit larger than the neck. */
+export const HEAD_SCALE = 1.14;
+/** Collision circles are this fraction of the drawn circles (forgiving by a hair). */
+export const HIT_FRACTION = 0.92;
+/** Width multiplier for segment i of n (0 = head end). */
+export const segmentTaper = (i: number, n: number) => 1 - (n <= 1 ? 0 : i / n) * BODY_TAPER;
+/** Drawn radius of segment i (head included) for a snake of body radius r. */
+export const drawnSegmentRadius = (r: number, i: number, n: number) =>
+  r * segmentTaper(i, n) * (i === 0 ? HEAD_SCALE : 1);
+export const headHitRadius = (r: number) => r * HEAD_SCALE * HIT_FRACTION;
+export const bodyHitRadius = (r: number, i: number, n: number) =>
+  r * segmentTaper(i, n) * HIT_FRACTION;
+/** Largest body hit radius any snake can have (grid query reach). */
+export const MAX_BODY_HIT_RADIUS = 90 * HIT_FRACTION;
 
 /** Ordinary food radius for a value in 0.2..1 (see addOrb). */
 export const foodRadius = (value: number) => 3 + value * 5;

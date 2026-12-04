@@ -160,6 +160,7 @@ export function spawnSnake(
     boostAcc: 0,
     kills: 0,
     ai: o.isPlayer ? null : { targetAngle: angle, boost: false },
+    spawnTick: state.tick,
   };
   state.snakes.push(snake);
   return snake;

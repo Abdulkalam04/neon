@@ -1,4 +1,12 @@
-import { CFG, DIFFICULTY, snakeRadius } from "./config";
+import {
+  bodyHitRadius,
+  DIFFICULTY,
+  CFG,
+  headHitRadius,
+  MAX_BODY_HIT_RADIUS,
+  SEGMENT_STRIDE,
+  snakeRadius,
+} from "./config";
 import { gridQuery, type Grid } from "./grid";
 import { rand } from "./rng";
 import type { GameState, Snake, Vec } from "./types";
@@ -96,15 +104,18 @@ export function thinkBots(state: GameState, grids: WorldGrids) {
           py = h.y + Math.sin(a) * look * k;
         if (Math.hypot(px, py) > state.worldRadius - r * 2) return true;
         let hit = false;
-        gridQuery(grids.bodies, px, py, r + snakeRadius(CFG.maxSegments), (v) => {
-          const si = Math.floor(v / 4096),
-            seg = v % 4096;
-          if (si === idx && seg < 25) return false;
+        gridQuery(grids.bodies, px, py, r * 1.6 + MAX_BODY_HIT_RADIUS, (v) => {
+          const si = Math.floor(v / SEGMENT_STRIDE),
+            seg = v % SEGMENT_STRIDE;
+          // A snake never collides with its own body, so it must not avoid it either
+          // (avoiding it made bots curl up and circle forever).
+          if (si === idx) return false;
           const o = state.snakes[si];
           if (!o || !o.alive) return false;
           const p = o.body[seg];
           if (!p) return false;
-          const rr = r + snakeRadius(o.length);
+          const rr =
+            headHitRadius(r) + bodyHitRadius(snakeRadius(o.length), seg, o.body.length) + r * 0.6;
           if ((p.x - px) ** 2 + (p.y - py) ** 2 < rr * rr) {
             hit = true;
             return true;

@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { CFG, DIFFICULTY, DT, createGame, snakeRadius, update } from "./index";
 
+/** Spawn shields would hide collisions in these unit tests; expire them. */
+const unshield = <T extends ReturnType<typeof createGame>>(s: T): T => {
+  for (const snake of s.snakes) snake.spawnTick = -CFG.spawnShieldTicks;
+  return s;
+};
 const make = (difficulty: "easy" | "normal" | "hard" = "normal") =>
-  createGame({ difficulty, playerName: "Tester", playerHue: 180, seed: 7 });
+  unshield(createGame({ difficulty, playerName: "Tester", playerHue: 180, seed: 7 }));
 
 describe("game core", () => {
   it("spawns 15 / 20 / 25 bots for easy / normal / hard", () => {
@@ -69,7 +74,9 @@ describe("game core", () => {
 
 describe("events", () => {
   it("reports who killed the player and emits eat events", () => {
-    const s = createGame({ difficulty: "normal", playerName: "Tester", playerHue: 180, seed: 7 });
+    const s = unshield(
+      createGame({ difficulty: "normal", playerName: "Tester", playerHue: 180, seed: 7 }),
+    );
     const p = s.snakes.find((x) => x.isPlayer)!;
     s.orbs.push({ id: 99998, x: p.body[0]!.x, y: p.body[0]!.y, r: 4, value: 1, hue: 0 });
     update(s, { [p.id]: { angle: null, boost: false } }, DT);
@@ -239,7 +246,7 @@ describe("head-to-head collisions", () => {
 
 /** Arena with only the player + one bot and a full stock of far-away food (so nothing spawns nearby). */
 const isolated = () => {
-  const s = createGame({ difficulty: "normal", playerName: "T", seed: 7 });
+  const s = unshield(createGame({ difficulty: "normal", playerName: "T", seed: 7 }));
   const p = s.snakes.find((x) => x.isPlayer)!;
   const bot = s.snakes.find((x) => !x.isPlayer)!;
   s.snakes = [p, bot];
