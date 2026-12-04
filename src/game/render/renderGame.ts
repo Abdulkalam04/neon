@@ -123,7 +123,9 @@ export function orbPopIn(o: Orb, tick: number): number {
 /** Compensates for camera zoom while keeping the starting-size rendering unchanged. */
 export function orbScreenScale(zoom: number, refZoom = 1): number {
   if (!Number.isFinite(zoom) || zoom <= 0 || !Number.isFinite(refZoom) || refZoom <= 0) return 1;
-  return Math.max(1, Math.min(2.6, refZoom / zoom));
+  // Only a slight boost when zoomed out: bigger food just made the zoomed-out
+  // arena look cluttered. MIN_FOOD_SCREEN_RADIUS keeps tiny food visible.
+  return Math.max(1, Math.min(1.25, Math.sqrt(refZoom / zoom)));
 }
 
 export function worldToScreen(cam: Camera, view: View, p: Vec, out: Vec = { x: 0, y: 0 }): Vec {

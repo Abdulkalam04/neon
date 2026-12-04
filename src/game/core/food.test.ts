@@ -64,7 +64,10 @@ describe("food visibility", () => {
       collectVisibleOrbs(state, x - 800, y - 450, x + 800, y + 450, normal, death);
       total += normal.length;
     }
-    expect(total / samples.length).toBeGreaterThan(120);
+    const average = total / samples.length;
+    // Plenty to eat, but not a carpet of food (players found 3600 orbs cluttered).
+    expect(average).toBeGreaterThan(60);
+    expect(average).toBeLessThan(160);
   });
 });
 

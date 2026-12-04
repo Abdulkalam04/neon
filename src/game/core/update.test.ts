@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CFG, DIFFICULTY, DT, createGame, snakeRadius, update } from "./index";
+import { CFG, DIFFICULTY, DT, MAX_SNAKE_RADIUS, createGame, snakeRadius, update } from "./index";
 
 /** Spawn shields would hide collisions in these unit tests; expire them. */
 const unshield = <T extends ReturnType<typeof createGame>>(s: T): T => {
@@ -274,8 +274,8 @@ describe("growth: length AND thickness", () => {
       prev = r;
     }
     expect(snakeRadius(20)).toBeCloseTo(11.6, 1);
-    expect(snakeRadius(500) / snakeRadius(20)).toBeGreaterThan(3.5);
-    expect(snakeRadius(CFG.maxSegments)).toBeLessThanOrEqual(90);
+    expect(snakeRadius(500) / snakeRadius(20)).toBeGreaterThan(2.5);
+    expect(snakeRadius(CFG.maxSegments)).toBeLessThanOrEqual(MAX_SNAKE_RADIUS);
   });
 
   it("eating pays growth out over several ticks, never in one jump", () => {
@@ -303,8 +303,9 @@ describe("growth: length AND thickness", () => {
 describe("large snake body collisions", () => {
   it("detects a small snake hitting a large snake body across grid cells", () => {
     const { s, p, bot } = isolated();
+    // Head in grid cell 0, the big body in cell 1, close enough to touch.
     p.body.forEach((segment) => {
-      segment.x = 57;
+      segment.x = 70;
       segment.y = 20;
     });
     p.angle = 0;

@@ -9,7 +9,7 @@ export const CFG = {
    * Ambient food kept in the arena (death drops excluded). 3600 on a 3000-radius
    * circle is ~180 orbs in a 1600x900 view — plentiful, Slither-like.
    */
-  orbTarget: 3600,
+  orbTarget: 1800,
   /** Ambient food spawned per tick while below orbTarget. */
   foodSpawnPerTick: 12,
   /** Share of respawned food placed around a living snake (so food keeps flowing near players). */
@@ -106,13 +106,16 @@ export const DIFFICULTY: Record<Difficulty, DifficultyProfile> = {
   },
 };
 
+/** Largest body radius (a fully grown snake is ~4.3x as thick as a new one). */
+export const MAX_SNAKE_RADIUS = 50;
 /**
- * Body radius for a given length. Starts at ~11.6 px (same as before for a new
- * snake) and then grows as a power curve, so a long snake is visibly *thicker*
- * and heavier, not just longer: ~24 px at 100, ~48 px at 500, ~84 px at 1500.
+ * Body radius for a given length: 11.6 for a new snake, then a gentle square
+ * root curve (~21 at 100, ~36 at 500, ~46 at 1000, capped at 50). Thickness
+ * grows slowly so the camera never has to zoom far out to keep a big snake on
+ * screen: big snakes look like a bigger version of a small one.
  */
 export const snakeRadius = (length: number) =>
-  Math.min(90, 11.6 + 0.9 * Math.pow(Math.max(length - 20, 0), 0.6));
+  Math.min(MAX_SNAKE_RADIUS, 11.6 + 1.1 * Math.sqrt(Math.max(length - 20, 0)));
 export const segmentSpacing = (radius: number) => radius * 0.45;
 
 /*
@@ -159,7 +162,7 @@ export const headHitRadius = (r: number) => r * HEAD_SCALE * HIT_FRACTION;
 export const bodyHitRadius = (r: number, i: number, n: number) =>
   r * segmentTaper(i, n) * HIT_FRACTION;
 /** Largest body hit radius any snake can have (grid query reach). */
-export const MAX_BODY_HIT_RADIUS = 90 * HIT_FRACTION;
+export const MAX_BODY_HIT_RADIUS = MAX_SNAKE_RADIUS * HIT_FRACTION;
 
 /** Ordinary food radius for a value in 0.2..1 (see addOrb). */
 export const foodRadius = (value: number) => 3 + value * 5;
@@ -171,13 +174,14 @@ export const MAX_ORB_RADIUS = Math.max(CFG.deathOrbMaxRadius, foodRadius(1));
  * the client camera and by the server's snapshot area so they always agree.
  */
 export const REFERENCE_VISIBLE_WORLD = 900;
-export const MIN_GROWTH_ZOOM = 0.3;
+export const MIN_GROWTH_ZOOM = 0.6;
 /**
  * How strongly the camera zooms out as the snake thickens (1 = thickness stays
- * constant on screen). 0.7 lets a big snake read as big without swallowing
- * the screen: on-screen width grows ~1.25x at length 100, ~1.6x at 500.
+ * constant on screen). Together with MIN_GROWTH_ZOOM the view widens from 900
+ * to at most 1500 world units (never "minified"), while on-screen thickness
+ * grows ~1.4x at length 100, ~1.9x at 500 and at most ~2.6x.
  */
-export const GROWTH_ZOOM_EXPONENT = 0.7;
+export const GROWTH_ZOOM_EXPONENT = 0.45;
 
 /** Camera zoom multiplier for a snake of this length (bigger snake => sees more). */
 export function growthZoomFactor(length: number): number {

@@ -31,10 +31,17 @@ describe("snake body shape as it grows", () => {
   it("looks alike small or big: on-screen thickness only grows gently", () => {
     const onScreen = (l: number) => snakeRadius(l) * growthZoomFactor(l);
     const small = onScreen(CFG.startLength);
-    expect(onScreen(100) / small).toBeLessThan(1.4);
-    expect(onScreen(500) / small).toBeLessThan(1.8);
-    expect(onScreen(2000) / small).toBeLessThan(2.6);
+    expect(onScreen(100) / small).toBeLessThan(1.5);
+    expect(onScreen(500) / small).toBeLessThan(2);
+    for (let l = 20; l <= CFG.maxSegments; l += 50) expect(onScreen(l) / small).toBeLessThan(2.7);
     expect(onScreen(500)).toBeGreaterThan(small); // bigger still reads as bigger
+  });
+
+  it("never zooms the arena out so far it looks miniature", () => {
+    // The view may widen from 900 to at most ~1500 world units however big you get.
+    for (let l = 20; l <= CFG.maxSegments; l += 50) {
+      expect(900 / growthZoomFactor(l)).toBeLessThanOrEqual(1500 + 1e-6);
+    }
   });
 
   it("grows the tail outward instead of stacking new points on the tip", () => {
