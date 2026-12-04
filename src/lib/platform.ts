@@ -86,6 +86,37 @@ export async function shareText(title: string, text: string) {
   }
 }
 
+export type ShareResult = "shared" | "copied" | "failed";
+
+/**
+ * Shares a room invite: the native share sheet in the Capacitor app, the
+ * clipboard on the web (falling back to the Web Share API when the clipboard
+ * is unavailable, e.g. on insecure http:// LAN origins).
+ */
+export async function shareRoomInvite(code: string, url: string | null): Promise<ShareResult> {
+  const text = url
+    ? `Join my Neon Serpent room! Code: ${code}\n${url}`
+    : `Join my Neon Serpent room! Code: ${code}`;
+  try {
+    if (isNative()) {
+      const { Share } = await import("@capacitor/share");
+      await Share.share({ title: "Neon Serpent room", text, dialogTitle: "Invite friends" });
+      return "shared";
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return "copied";
+    }
+    if (typeof navigator !== "undefined" && navigator.share) {
+      await navigator.share({ title: "Neon Serpent room", text });
+      return "shared";
+    }
+  } catch (error) {
+    console.warn("Sharing the room invite failed", error);
+  }
+  return "failed";
+}
+
 export async function setStatusBarHidden(hidden: boolean) {
   if (!isNative()) return;
   const { StatusBar, Style } = await import("@capacitor/status-bar");

@@ -16,7 +16,7 @@
     "cap:ios": "npx cap open ios",
     "cap:assets": "npx @capacitor/assets generate --android --ios --iconBackgroundColor=\"#020923\" --iconBackgroundColorDark=\"#020923\" --splashBackgroundColor=\"#020923\" --splashBackgroundColorDark=\"#020923\"",
     "version:bump": "node scripts/bump-version.mjs",
-    "server:dev": "tsx watch server/src/index.ts",
+    "server:dev": "tsx watch server/src/index.ts --dev",
     "server:build": "esbuild server/src/index.ts --bundle --platform=node --format=esm --packages=external --target=node24 --outfile=dist-server/index.js",
     "server:start": "node dist-server/index.js",
     "lint": "eslint .",

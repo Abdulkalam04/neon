@@ -8,11 +8,18 @@ import {
   update,
 } from "../../src/game/core";
 import { CFG, viewRadiusFor } from "../../src/game/core/config";
-import type { GameEvent, GameState, Inputs, Orb, PlayerInput } from "../../src/game/core/types";
+import type {
+  Difficulty,
+  GameEvent,
+  GameState,
+  Inputs,
+  Orb,
+  PlayerInput,
+} from "../../src/game/core/types";
 import type { SnakeSkin, WireSnake, WireSnapshot } from "../../src/game/net/types";
 import { encodeBody } from "../../src/game/net/bodyCodec";
 import { createOrbView, diffOrbs, type OrbView } from "../../src/game/net/orbSync";
-import type { ServerMessage } from "../../shared/protocol";
+import type { RoomInfo, ServerMessage } from "../../shared/protocol";
 import { clampAngle, hexToHue } from "./validation";
 
 export interface ConnectedClient {
@@ -38,11 +45,15 @@ const SNAPSHOT_HZ = 30;
 const MAX_INPUTS_PER_SEC = 120;
 const TICK_BUDGET_MS = 1000 / SIM_TICK_RATE;
 
+export const ROOM_MAX_PLAYERS = 30;
+
 export class Room {
+  /** The room code. */
   public readonly id: string;
-  public readonly isPrivate: boolean;
-  public readonly region: string;
-  public readonly maxPlayers: number = 30;
+  public readonly difficulty: Difficulty;
+  public readonly maxPlayers: number = ROOM_MAX_PLAYERS;
+  /** Snake id of the host (creator; passes to the next human when they leave). */
+  public hostId = 0;
 
   public state: GameState;
   public clients: Map<number, ConnectedClient> = new Map();
@@ -54,16 +65,15 @@ export class Room {
   private snapTimer: NodeJS.Timeout | null = null;
   private destroyed = false;
 
-  constructor(id: string, isPrivate: boolean, region = "eu", seed = Date.now()) {
+  constructor(id: string, difficulty: Difficulty = "normal", seed = Date.now()) {
     this.id = id;
-    this.isPrivate = isPrivate;
-    this.region = region;
+    this.difficulty = difficulty;
 
-    // Start with 12 bots and no human player initially
+    // Same AI population as solo play on this difficulty, and it stays constant
+    // however many humans join: rooms are always full of bots.
     this.state = createGame({
-      difficulty: isPrivate ? "easy" : "normal",
+      difficulty,
       noPlayer: true,
-      minTotalSnakes: 12,
       seed: seed & 0x7fffffff || 12345,
     });
 
@@ -73,6 +83,19 @@ export class Room {
 
   public get clientCount(): number {
     return this.clients.size;
+  }
+
+  public info(): RoomInfo {
+    let bots = 0;
+    for (const s of this.state.snakes) if (!s.isPlayer && s.alive) bots++;
+    return {
+      code: this.id,
+      difficulty: this.difficulty,
+      humans: this.clients.size,
+      maxPlayers: this.maxPlayers,
+      bots,
+      hostId: this.hostId,
+    };
   }
 
   public hasSpace(): boolean {
@@ -101,12 +124,13 @@ export class Room {
     this.clients.set(snakeId, client);
     this.inputs[snakeId] = { angle: null, boost: false };
     this.emptySince = null;
+    if (!this.hostId || !this.clients.has(this.hostId)) this.hostId = snakeId;
 
-    // Send welcome message
     const welcome: ServerMessage = {
       t: "welcome",
       youId: snakeId,
       worldRadius: this.state.worldRadius,
+      room: this.info(),
     };
     this.send(ws, welcome);
 
@@ -121,6 +145,10 @@ export class Room {
       this.dropDisconnectedSnakeFood(snakeId);
       removeSnake(this.state, snakeId);
 
+      if (this.hostId === snakeId) {
+        // Host left: the longest-connected remaining human becomes host.
+        this.hostId = this.clients.keys().next().value ?? 0;
+      }
       if (this.clients.size === 0) {
         this.emptySince = Date.now();
       }
@@ -207,6 +235,7 @@ export class Room {
       score: Math.floor(s.length * 10),
     }));
 
+    const room = this.info();
     const orbsById = new Map<number, Orb>();
     for (const orb of this.state.orbs) orbsById.set(orb.id, orb);
 
@@ -262,6 +291,7 @@ export class Room {
       const msg: ServerMessage = {
         t: "state",
         ...snapshot,
+        room,
       };
       this.send(client.ws, msg);
     }

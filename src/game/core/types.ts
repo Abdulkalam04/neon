@@ -51,11 +51,13 @@ export type GameEvent =
   | {
       type: "death";
       snakeId: number;
+      /** Name of the snake that died (for the kill feed). */
+      victimName: string;
       killerId: number | null;
       killerName: string | null;
       isPlayer: boolean;
     }
-  | { type: "eat"; snakeId: number; x: number; y: number; value: number }
+  | { type: "eat"; snakeId: number; x: number; y: number; value: number; hue: number }
   | { type: "kill"; snakeId: number; victimId: number };
 
 export interface GameState {
@@ -71,8 +73,11 @@ export interface GameState {
   events: GameEvent[];
   /** Ticks at which a replacement bot should spawn. */
   respawnAt: number[];
-  /** Optional minimum total snakes to maintain in multiplayer arenas. */
-  minTotalSnakes?: number | undefined;
+  /**
+   * AI snakes kept alive in the arena, regardless of how many humans are in it
+   * (solo and rooms use the same per-difficulty number). Dead bots respawn.
+   */
+  botTarget: number;
 }
 
 export interface PlayerInput {

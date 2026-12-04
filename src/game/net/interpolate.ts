@@ -53,6 +53,7 @@ function createScratch(): InterpolationScratch {
       playerId: 0,
       events: [],
       respawnAt: [],
+      botTarget: 0,
       nextId: 0,
     },
   };

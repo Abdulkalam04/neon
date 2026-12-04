@@ -10,7 +10,7 @@ describe("bot collision avoidance", () => {
       difficulty: "easy",
       seed: 1,
       noPlayer: true,
-      minTotalSnakes: 0,
+      bots: 0,
     });
     const bot = spawnSnake(state, {
       name: "bot",

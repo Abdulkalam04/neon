@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getServerList, reconnectDelay, validateServerUrl, waitForServer } from "./serverConfig";
+import { getRoomServer, reconnectDelay, validateServerUrl, waitForServer } from "./serverConfig";
 
 describe("server configuration", () => {
   it("allows secure production endpoints and local development sockets", () => {
@@ -21,16 +21,21 @@ describe("server configuration", () => {
   });
 
   it("builds health and info endpoints for an optional custom server", () => {
-    expect(
-      getServerList("wss://custom.example.com").find((server) => server.id === "custom"),
-    ).toEqual({
-      id: "custom",
-      label: "Custom server",
+    expect(getRoomServer("wss://custom.example.com")).toEqual({
       wsUrl: "wss://custom.example.com",
       httpUrl: "https://custom.example.com",
       healthUrl: "https://custom.example.com/health",
       infoUrl: "https://custom.example.com/info",
+      custom: true,
     });
+  });
+
+  it("uses a single room server (no public server list or regions)", () => {
+    const server = getRoomServer();
+    expect(server.custom).toBe(false);
+    expect(server).not.toHaveProperty("id");
+    expect(server).not.toHaveProperty("label");
+    expect(server.healthUrl.endsWith("/health")).toBe(true);
   });
 
   it("calculates capped exponential reconnect delays with deterministic jitter", () => {
@@ -45,8 +50,7 @@ describe("server configuration", () => {
     await expect(
       waitForServer(
         {
-          id: "asia",
-          label: "Asia",
+          custom: false,
           wsUrl: "wss://game.example",
           httpUrl: "https://game.example",
           healthUrl: "https://game.example/health",

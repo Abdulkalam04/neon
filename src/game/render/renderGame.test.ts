@@ -33,10 +33,10 @@ describe("death orb lifetime", () => {
       difficulty: "easy",
       seed: 19,
       noPlayer: true,
-      minTotalSnakes: 1,
+      bots: 1,
     });
     const bot = state.snakes[0]!;
-    state.minTotalSnakes = 0;
+    state.botTarget = 0;
     state.orbs = [];
     bot.angle = 0;
     bot.ai!.targetAngle = 0;

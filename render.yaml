@@ -2,6 +2,7 @@ services:
   - type: web
     name: neon-serpent-server
     runtime: node
+    # Hosting location only; the game has no region selection.
     region: singapore
     plan: free
     numInstances: 1

@@ -43,6 +43,7 @@ export function createRenderInterpolator(): RenderInterpolator {
       playerId: 0,
       events: [],
       respawnAt: [],
+      botTarget: 0,
     },
   };
 }

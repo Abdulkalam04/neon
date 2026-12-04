@@ -1,10 +1,10 @@
+/** The one room server this build talks to (or a player-supplied custom one). */
 export interface ServerConfig {
-  id: string;
-  label: string;
   wsUrl: string;
   httpUrl: string;
   healthUrl: string;
   infoUrl: string;
+  custom: boolean;
 }
 
 interface ServerUrlOptions {
@@ -51,43 +51,40 @@ function getHttpUrl(wsUrl: string, configuredHttpUrl?: string): string {
   return url.origin;
 }
 
-export function getServerList(customUrl?: string): ServerConfig[] {
-  const configuredUrl = env["VITE_WS_URL"]?.trim();
-  const defaultUrl = configuredUrl || (env.PROD ? "" : "ws://localhost:8080");
-  const servers: ServerConfig[] = [];
-
-  if (defaultUrl) {
-    const wsUrl = validateServerUrl(defaultUrl);
-    servers.push({
-      id: "asia",
-      label: "Asia",
-      wsUrl,
-      ...makeHttpEndpoints(getHttpUrl(wsUrl, env["VITE_HTTP_URL"])),
-    });
-  }
-
-  if (customUrl?.trim()) {
-    const wsUrl = validateServerUrl(customUrl);
-    servers.push({
-      id: "custom",
-      label: "Custom server",
-      wsUrl,
-      ...makeHttpEndpoints(getHttpUrl(wsUrl)),
-    });
-  }
-
-  return servers;
+/** `npm run server:dev` listens on port 3000 (Vite's dev server already uses 8080). */
+export const DEV_ROOM_SERVER_PORT = 3000;
+/**
+ * Development fallback: the room server on the same host that served the page,
+ * so a phone opening http://<laptop-ip>:8080 talks to ws://<laptop-ip>:3000.
+ */
+export function devRoomServerUrl(): string {
+  const host =
+    typeof window !== "undefined" && window.location?.hostname
+      ? window.location.hostname
+      : "localhost";
+  const safeHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `ws://${safeHost}:${DEV_ROOM_SERVER_PORT}`;
 }
 
-export function getSelectedServer(customUrl?: string): ServerConfig {
-  const servers = getServerList(customUrl);
-  const server = customUrl?.trim()
-    ? servers.find((candidate) => candidate.id === "custom")
-    : servers.find((candidate) => candidate.id === "asia");
-  if (!server) {
-    throw new Error("Set VITE_WS_URL to configure the multiplayer server.");
+/**
+ * Resolves the room server: a custom URL if the player set one, otherwise
+ * VITE_WS_URL, otherwise the local dev server in development builds.
+ * There are no public server lists or regions.
+ */
+export function getRoomServer(customUrl?: string): ServerConfig {
+  if (customUrl?.trim()) {
+    const wsUrl = validateServerUrl(customUrl);
+    return { wsUrl, ...makeHttpEndpoints(getHttpUrl(wsUrl)), custom: true };
   }
-  return server;
+  const configuredUrl = env["VITE_WS_URL"]?.trim();
+  const defaultUrl = configuredUrl || (env.PROD ? "" : devRoomServerUrl());
+  if (!defaultUrl) {
+    throw new Error(
+      "No room server is configured for this build. Set VITE_WS_URL, or enter a server address under Advanced.",
+    );
+  }
+  const wsUrl = validateServerUrl(defaultUrl);
+  return { wsUrl, ...makeHttpEndpoints(getHttpUrl(wsUrl, env["VITE_HTTP_URL"])), custom: false };
 }
 
 function makeHttpEndpoints(httpUrl: string) {

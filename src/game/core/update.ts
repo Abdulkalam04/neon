@@ -81,14 +81,12 @@ export function update(state: GameState, inputs: Inputs, dt: number): GameState 
 
   // Remove dead bots, schedule replacements, refill food.
   let writeSnake = 0;
-  let humanCount = 0;
   let currentBots = 0;
   for (let i = 0; i < state.snakes.length; i++) {
     const snake = state.snakes[i]!;
     if (!snake.alive && !snake.isPlayer) continue;
     state.snakes[writeSnake++] = snake;
-    if (snake.isPlayer && snake.alive) humanCount++;
-    else if (!snake.isPlayer) currentBots++;
+    if (!snake.isPlayer) currentBots++;
   }
   state.snakes.length = writeSnake;
 
@@ -96,13 +94,14 @@ export function update(state: GameState, inputs: Inputs, dt: number): GameState 
   for (let i = 0; i < state.respawnAt.length; i++) {
     const tick = state.respawnAt[i]!;
     if (tick > state.tick) state.respawnAt[writeRespawn++] = tick;
-    else spawnBot(state);
+    else if (currentBots < state.botTarget) {
+      spawnBot(state);
+      currentBots++; // count it, or a second replacement gets scheduled
+    }
   }
   state.respawnAt.length = writeRespawn;
-  const targetBots =
-    state.minTotalSnakes !== undefined
-      ? Math.max(0, state.minTotalSnakes - humanCount)
-      : DIFFICULTY[state.difficulty].bots;
+  // Constant AI population: the number of humans never changes it.
+  const targetBots = state.botTarget;
   const missingBots = Math.max(0, targetBots - currentBots - state.respawnAt.length);
   for (let i = 0; i < missingBots; i++) state.respawnAt.push(state.tick + CFG.respawnDelayTicks);
   // Death drops do not count towards the ambient food target, otherwise a big
@@ -211,7 +210,14 @@ function eatFood(state: GameState, grids: WorldGrids, eaten: Set<number>) {
         // both length and thickness swell smoothly instead of popping.
         s.growth += o.value;
         if (s.isPlayer)
-          state.events.push({ type: "eat", snakeId: s.id, x: o.x, y: o.y, value: o.value });
+          state.events.push({
+            type: "eat",
+            snakeId: s.id,
+            x: o.x,
+            y: o.y,
+            value: o.value,
+            hue: o.hue,
+          });
       }
     });
   }
@@ -389,6 +395,7 @@ function killSnake(state: GameState, s: Snake, killer: Snake | null) {
   state.events.push({
     type: "death",
     snakeId: s.id,
+    victimName: s.name,
     killerId: killer?.id ?? null,
     killerName: killer?.name ?? null,
     isPlayer: s.isPlayer,

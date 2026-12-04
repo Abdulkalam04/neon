@@ -174,7 +174,7 @@ describe("head-to-head collisions", () => {
       const s = make();
       s.orbs = [];
       s.snakes = s.snakes.filter((x) => x.isPlayer);
-      s.minTotalSnakes = 1;
+      s.botTarget = 0;
       const p = s.snakes[0]!;
       return { s, p, h: p.body[0]! };
     };
@@ -250,7 +250,7 @@ const isolated = () => {
   const p = s.snakes.find((x) => x.isPlayer)!;
   const bot = s.snakes.find((x) => !x.isPlayer)!;
   s.snakes = [p, bot];
-  s.minTotalSnakes = 2;
+  s.botTarget = 1;
   s.respawnAt = [];
   s.orbs = Array.from({ length: CFG.orbTarget }, (_, i) => ({
     id: 80000 + i,
@@ -415,5 +415,29 @@ describe("death drops", () => {
     update(s, {}, DT);
     expect(drops(s).length).toBe(0);
     expect(s.orbs.filter((o) => o.kind !== "death").length).toBeGreaterThan(0);
+  });
+});
+
+describe("constant AI population", () => {
+  it("keeps the same number of bots no matter how many humans join", async () => {
+    const { addPlayerSnake } = await import("./state");
+    const s = createGame({ difficulty: "normal", seed: 9, noPlayer: true });
+    const bots = () => s.snakes.filter((sn) => !sn.isPlayer && sn.alive).length;
+    const target = s.botTarget;
+    expect(bots()).toBe(target);
+    for (let i = 0; i < 5; i++) addPlayerSnake(s, `p${i}`, 100);
+    expect(bots()).toBe(target);
+    for (let i = 0; i < 600; i++) update(s, {}, DT);
+    expect(bots()).toBeGreaterThanOrEqual(target - 2); // a few may be mid-respawn
+    for (let i = 0; i < 300; i++) update(s, {}, DT);
+    // Never more than the target (no extra bots spawned to "fill" for anyone).
+    expect(bots()).toBeLessThanOrEqual(target);
+  });
+
+  it("names bots like real players and keeps names unique", () => {
+    const s = createGame({ difficulty: "hard", seed: 3 });
+    const names = s.snakes.filter((sn) => !sn.isPlayer).map((sn) => sn.name);
+    expect(new Set(names).size).toBe(names.length);
+    for (const n of names) expect(n).not.toMatch(/\b(bot|ai|cpu)\b/i);
   });
 });

@@ -1,19 +1,20 @@
 import { createGame, DT, update, type GameEvent, type GameState } from "@/game/core";
 import { hexToHue } from "@/game/render/renderGame";
-import {
-  REGIONS,
-  type ConnectionStatus,
-  type GameConnection,
-  type NetSnapshot,
-  type RegionId,
-  type SnakeSkin,
+import type {
+  ConnectionStatus,
+  GameConnection,
+  NetSnapshot,
+  RoomDetails,
+  RoomTarget,
+  SnakeSkin,
 } from "./types";
 
-const SNAPSHOT_HZ = 20;
+const SNAPSHOT_HZ = 30;
 
 /**
- * Fake server: runs the local game core; bots pretend to be other players.
- * Snapshots are sent at 20Hz with simulated latency so the client must interpolate.
+ * Fake room server for offline development/tests: runs the local game core
+ * (bots pretend to be other players) and sends snapshots at 30 Hz with
+ * simulated latency so the client must interpolate.
  */
 export class MockConnection implements GameConnection {
   private state: GameState | null = null;
@@ -26,22 +27,36 @@ export class MockConnection implements GameConnection {
   private ping: number;
   private basePing: number;
   private reconnectUntil = 0;
+  private roomInfo: RoomDetails | null = null;
 
-  constructor(region: RegionId = "eu") {
-    this.basePing = REGIONS.find((r) => r.id === region)?.basePing ?? 50;
+  constructor(basePing = 50) {
+    this.basePing = basePing;
     this.ping = this.basePing;
   }
 
-  async connect(name: string, skin: SnakeSkin, roomCode?: string): Promise<void> {
+  get room(): RoomDetails | null {
+    return this.roomInfo;
+  }
+
+  async connect(name: string, skin: SnakeSkin, target: RoomTarget): Promise<RoomDetails> {
     this.setStatus("connecting");
     await new Promise((r) => setTimeout(r, 600 + Math.random() * 600));
+    const difficulty = "create" in target ? target.create : "normal";
     this.state = createGame({
-      difficulty: roomCode ? "easy" : "normal",
+      difficulty,
       playerName: name || "Player",
       playerHue: hexToHue(skin.primary),
       seed: Date.now() & 0x7fffffff || 1,
     });
     this.setStatus("connected");
+    this.roomInfo = {
+      code: "join" in target ? target.join : "MOCK1",
+      difficulty,
+      humans: 1,
+      maxPlayers: 30,
+      bots: this.state.botTarget,
+      hostId: this.state.playerId,
+    };
 
     let simAcc = 0;
     let last = performance.now();
@@ -60,6 +75,7 @@ export class MockConnection implements GameConnection {
       setInterval(() => this.emitSnapshot(), 1000 / SNAPSHOT_HZ),
       setInterval(() => this.tickNetwork(), 1000),
     );
+    return this.roomInfo;
   }
 
   sendInput(angle: number | null, boost: boolean) {

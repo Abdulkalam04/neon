@@ -2,43 +2,60 @@ import { CFG, DIFFICULTY, foodRadius, segmentSpacing, snakeRadius } from "./conf
 import { rand, randPick, randRange } from "./rng";
 import type { Difficulty, GameState, Orb, Snake, Vec } from "./types";
 
+/** Bot names styled like real players' names. */
 const NAMES = [
-  "Viper",
-  "NeonFang",
-  "Glitch",
-  "Byte",
-  "Hexa",
-  "Zapper",
-  "Nova",
+  "kevin",
+  "Shadow",
+  "xXViperXx",
+  "NoobMaster",
+  "lil snek",
+  "Mara",
+  "ttv_zane",
   "Pixel",
-  "Ronin",
-  "Sable",
-  "Quark",
-  "Echo",
+  "jojo",
+  "SirSlither",
+  "Nova",
+  "ghost_42",
+  "Lena <3",
   "Blitz",
+  "big chungus",
+  "Kaito",
+  "pro gamer",
   "Mamba",
-  "Cobra",
+  "ZeroCool",
+  "anna.k",
+  "Rex",
+  "CobraKai",
+  "dani",
+  "TurboTom",
+  "Yuki",
+  "noodle",
+  "Ronin",
+  "hungry boi",
+  "Echo",
+  "MrWiggles",
+  "Sofia",
   "Drift",
-  "Vortex",
-  "Static",
-  "Lumen",
+  "not a bot",
+  "Luca",
+  "Quinn",
+  "TheEel",
+  "Milo",
+  "Frosty",
+  "Ava",
+  "Danger Noodle",
+  "bruh",
   "Kraken",
-  "Orbit",
-  "Shade",
-  "Turbo",
-  "Jinx",
-  "Ziggy",
-  "Pulse",
-  "Rogue",
+  "Iris",
+  "Snek Lord",
+  "Omar",
+  "Viktor",
+  "pls no",
   "Nyx",
-  "Comet",
-  "Taipan",
-  "Fizz",
-  "Wraith",
-  "Sonic",
+  "Hugo",
+  "Wiggly",
   "Ember",
-  "Frost",
-  "Bolt",
+  "Zed",
 ];
 
 export interface CreateGameOptions {
@@ -46,7 +63,8 @@ export interface CreateGameOptions {
   playerName?: string | undefined;
   playerHue?: number | undefined;
   seed?: number | undefined;
-  minTotalSnakes?: number | undefined;
+  /** AI snakes to keep in the arena. Defaults to the difficulty's bot count. */
+  bots?: number | undefined;
   noPlayer?: boolean | undefined;
 }
 
@@ -62,7 +80,7 @@ export function createGame(opts: CreateGameOptions): GameState {
     playerId: 0,
     events: [],
     respawnAt: [],
-    minTotalSnakes: opts.minTotalSnakes,
+    botTarget: Math.max(0, Math.floor(opts.bots ?? DIFFICULTY[opts.difficulty].bots)),
   };
   for (let i = 0; i < CFG.orbTarget; i++) spawnFood(state, false);
   // The initial field is already there when the game starts: no pop-in animation.
@@ -76,11 +94,7 @@ export function createGame(opts: CreateGameOptions): GameState {
     });
     state.playerId = player.id;
   }
-  const initialBots =
-    opts.minTotalSnakes !== undefined
-      ? Math.max(0, opts.minTotalSnakes - (opts.noPlayer ? 0 : 1))
-      : DIFFICULTY[opts.difficulty].bots;
-  for (let i = 0; i < initialBots; i++) spawnBot(state);
+  for (let i = 0; i < state.botTarget; i++) spawnBot(state);
   return state;
 }
 
@@ -97,27 +111,7 @@ export function addPlayerSnake(state: GameState, name: string, hue: number, skin
     state.playerId = snake.id;
   }
 
-  // If arena has a target snake count, shrink bot count as humans join
-  if (state.minTotalSnakes !== undefined) {
-    const aliveHumans = state.snakes.filter((s) => s.isPlayer && s.alive).length;
-    const targetBots = Math.max(0, state.minTotalSnakes - aliveHumans);
-    const aliveBots = state.snakes.filter((s) => !s.isPlayer && s.alive);
-    if (aliveBots.length > targetBots) {
-      let furthestBot: Snake | null = null;
-      let maxDist = -1;
-      for (const bot of aliveBots) {
-        const d = Math.hypot(bot.body[0]!.x - at.x, bot.body[0]!.y - at.y);
-        if (d > maxDist) {
-          maxDist = d;
-          furthestBot = bot;
-        }
-      }
-      if (furthestBot) {
-        removeSnake(state, furthestBot.id);
-      }
-    }
-  }
-
+  // Bots are NOT removed when humans join: rooms always stay full of AI.
   return snake.id;
 }
 
@@ -176,6 +170,7 @@ export function spawnBot(state: GameState): Snake {
   }
   const used = new Set(state.snakes.map((s) => s.name));
   let name = randPick(state, NAMES);
+  for (let tries = 0; tries < 6 && used.has(name); tries++) name = randPick(state, NAMES);
   if (used.has(name)) name = `${name}${Math.floor(randRange(state, 2, 99))}`;
   return spawnSnake(state, {
     name,

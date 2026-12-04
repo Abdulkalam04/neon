@@ -106,7 +106,7 @@ function Index() {
             search={{ mode: "online" }}
             className="neon-btn glow-cyan inline-flex min-h-12 items-center justify-center px-6 py-3 text-center font-display text-base"
           >
-            PLAY ONLINE
+            ROOMS
           </Link>
           <Link
             to="/customize"

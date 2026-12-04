@@ -82,15 +82,16 @@ import {
   type DeathStats,
   type HudData,
 } from "@/components/game/Hud";
-const OnlineLobby = lazy(() =>
-  import("@/components/game/OnlineLobby").then((module) => ({ default: module.OnlineLobby })),
+const RoomLobby = lazy(() =>
+  import("@/components/game/RoomLobby").then((module) => ({ default: module.RoomLobby })),
 );
+import type { LobbyBusy } from "@/components/game/RoomLobby";
+import { RoomBadge } from "@/components/game/RoomBadge";
 import { normalizeRoomCode } from "@/game/net/roomCode";
-import { MockConnection } from "@/game/net/MockConnection";
-import { WebSocketConnection } from "@/game/net/WebSocketConnection";
-import { getSelectedServer, waitForServer } from "@/lib/serverConfig";
+import { RoomConnectionError, WebSocketConnection } from "@/game/net/WebSocketConnection";
+import { getRoomServer, waitForServer } from "@/lib/serverConfig";
 import { interpolate, type TimedSnapshot } from "@/game/net/interpolate";
-import type { ConnectionStatus, GameConnection, RegionId } from "@/game/net/types";
+import type { ConnectionStatus, GameConnection, RoomTarget } from "@/game/net/types";
 import { provideTapFeedback } from "@/lib/uiFeedback";
 import { visualProfile, type VisualProfile } from "@/lib/qualityProfile";
 import {
@@ -101,6 +102,7 @@ import {
 } from "@/lib/pauseState";
 import { clearPlayFlow, currentStorage, readPlayFlow, writePlayFlow } from "@/lib/appPersistence";
 import { reducePlayFlow, restorePlayFlow, type PlayMode } from "@/game/flow/playFlow";
+import { pushKillFeed, type KillFeedEntry } from "@/game/flow/killFeed";
 
 type Mode = PlayMode;
 
@@ -284,6 +286,8 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   const gameActive = phase === "playing" || (mode === "ai" && phase === "paused");
   const [runId, setRunId] = useState(0);
   const hudRef = useRef<HudData | null>(null);
+  const killFeedRef = useRef<KillFeedEntry[]>([]);
+  const youIdRef = useRef(0);
   const [pauseState, dispatchPause] = useReducer(
     (state: PauseState, action: PauseAction) => reducePauseState(state, action, mode),
     initialPauseState,
@@ -292,11 +296,14 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   const [onlineMenuOpen, setOnlineMenuOpen] = useState(false);
   const [onlineBackgroundWarning, setOnlineBackgroundWarning] = useState(false);
   const [touch, setTouch] = useState(false);
-  const [region, setRegion] = useState<RegionId>("asia");
-  const [finding, setFinding] = useState(false);
+  const [busy, setBusy] = useState<LobbyBusy | null>(null);
   const [isWakingUp, setIsWakingUp] = useState(false);
   const [wakeElapsedMs, setWakeElapsedMs] = useState(0);
-  const [serverError, setServerError] = useState<string | null>(null);
+  const [serverError, setServerError] = useState<{
+    title: string;
+    message: string;
+    retry: RoomTarget | null;
+  } | null>(null);
   const netStatusRef = useRef<ConnectionStatus>("disconnected");
   const pingRef = useRef(0);
   const fpsRef = useRef(0);
@@ -361,6 +368,8 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   );
 
   const inputRef = useRef<ClientInput>(createClientInput());
+  const getRoom = useCallback(() => connRef.current?.room ?? null, []);
+  const getYouId = useCallback(() => youIdRef.current, []);
   const resetInput = useCallback(() => {
     resetClientInput(inputRef.current);
     window.dispatchEvent(new Event("neon-reset-input"));
@@ -648,6 +657,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
               if (live.current.vibrationEnabled) void vibrate("big-eat").catch(console.error);
             }
           } else if (e.type === "death") {
+            pushKillFeed(killFeedRef, e, state.playerId);
             if (e.isPlayer && e.snakeId === state.playerId && !dead) {
               dead = true;
               inp.boost = false; // reset boost on death
@@ -811,6 +821,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
       const now = performance.now();
       buffer.push({ snap, at: stampSnapshot(clock, snap.tick, now) });
       if (buffer.length > 30) buffer.splice(0, buffer.length - 30);
+      youIdRef.current = snap.youId;
       const me = findSnakeById(snap.snakes, snap.youId);
       if (me?.alive) best = Math.max(best, me.length);
       reconcilePredictor(predictor, snap, now, pingRef.current);
@@ -821,6 +832,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
           if (live.current.vibrationEnabled && e.value >= 5)
             void vibrate("big-eat").catch(console.error);
         } else if (e.type === "death") {
+          pushKillFeed(killFeedRef, e, snap.youId);
           if (e.snakeId === snap.youId && !dead) {
             dead = true;
             inp.boost = false; // reset boost on death
@@ -982,11 +994,24 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     setServerError(null);
     setIsWakingUp(false);
     setWakeElapsedMs(0);
-    setFinding(false);
+    setBusy(null);
     navigate({ to: "/play", search: { mode: "ai" }, replace: true });
   };
 
-  const startOnline = async () => {
+  const cancelConnecting = () => {
+    connectionAttemptRef.current++;
+    connectionAbortRef.current?.abort();
+    connectionAbortRef.current = null;
+    connRef.current?.disconnect();
+    connRef.current = null;
+    setBusy(null);
+    setIsWakingUp(false);
+    setWakeElapsedMs(0);
+    dispatchFlow({ type: "return-to-lobby" });
+  };
+
+  /** Create a room (host picks difficulty) or join one by code. */
+  const startOnline = async (target: RoomTarget) => {
     const attempt = ++connectionAttemptRef.current;
     connectionAbortRef.current?.abort();
     const abortController = new AbortController();
@@ -997,15 +1022,20 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     setAudioMuted(muted);
     connRef.current?.disconnect();
     hudRef.current = null;
+    killFeedRef.current = [];
     dispatchPause({ type: "reset" });
     setOnlineMenuOpen(false);
-    setFinding(true);
+    setBusy(
+      "create" in target
+        ? { kind: "create", difficulty: target.create }
+        : { kind: "join", code: target.join },
+    );
     setServerError(null);
-    setIsWakingUp(true);
+    setIsWakingUp(false);
     setWakeElapsedMs(0);
 
     try {
-      const server = getSelectedServer(customServerUrl);
+      const server = getRoomServer(customServerUrl);
       await waitForServer(
         server,
         (elapsedMs) => {
@@ -1016,8 +1046,9 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         abortController.signal,
       );
       if (connectionAttemptRef.current !== attempt) return;
+      setIsWakingUp(false);
 
-      const conn = new WebSocketConnection(region, server.wsUrl);
+      const conn = new WebSocketConnection(server.wsUrl);
       connRef.current = conn;
       conn.onStatus((status, ping) => {
         pingRef.current = ping;
@@ -1025,22 +1056,21 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
           netStatusRef.current = status;
         }
       });
-      await conn.connect(nickname.trim() || "Player", skin, room || flow.room);
-      setIsWakingUp(false);
-      if (connRef.current !== conn) return;
-      setFinding(false);
+      const joined = await conn.connect(nickname.trim() || "Player", skin, target);
+      if (connRef.current !== conn || connectionAttemptRef.current !== attempt) return;
+      setBusy(null);
+      // Put the code in the URL so it can be shared / restored, and remember it for rejoining.
+      dispatchFlow({ type: "set-room", room: joined.code });
+      void navigate({ to: "/play", search: { mode: "online", room: joined.code }, replace: true });
       beginLoading();
     } catch (error) {
       if (connectionAttemptRef.current !== attempt) return;
       connRef.current?.disconnect();
       connRef.current = null;
       setIsWakingUp(false);
-      setFinding(false);
-      setServerError(
-        error instanceof Error
-          ? error.message
-          : "The multiplayer server is unreachable. Please try again.",
-      );
+      setBusy(null);
+      dispatchFlow({ type: "return-to-lobby" });
+      setServerError(describeRoomError(error, target));
     } finally {
       if (connectionAbortRef.current === abortController) connectionAbortRef.current = null;
     }
@@ -1054,10 +1084,7 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
   };
 
   const start = () => {
-    if (mode === "online") {
-      void startOnline();
-      return;
-    }
+    if (mode === "online") return;
     unlockAudio();
     setAudioMuted(muted);
     setAudioVolume(volume);
@@ -1098,7 +1125,8 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     connRef.current?.disconnect();
     connRef.current = null;
     dispatchFlow({ type: "play-again" });
-    void startOnline();
+    // Rejoin the same room (it stays open for 30 s after the last player leaves).
+    if (flow.room) void startOnline({ join: flow.room });
   };
 
   const returnToMainMenu = () => {
@@ -1166,9 +1194,14 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         mode={mode}
         showHud={showHud}
         statusRef={netStatusRef}
+        errorMessage={
+          connRef.current instanceof WebSocketConnection
+            ? (connRef.current.lastError?.message ?? null)
+            : null
+        }
         onReconnect={() => {
           dispatchFlow({ type: "return-to-lobby" });
-          void startOnline();
+          if (flow.room) void startOnline({ join: flow.room });
         }}
         onPlayOffline={playVsAi}
       />
@@ -1238,54 +1271,69 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         </Overlay>
       )}
 
-      {mode === "online" && (phase === "lobby" || phase === "connecting") && !showTutorial && (
-        <Overlay>
-          <Suspense fallback={<p role="status">Preparing multiplayer lobby…</p>}>
-            <OnlineLobby
-              region={region}
-              onRegion={setRegion}
-              room={room || flow.room}
-              onRoom={(code) => {
-                dispatchFlow({ type: "set-room", room: code ?? "" });
-                void navigate({
-                  to: "/play",
-                  search: { mode: "online", ...(code ? { room: code } : {}) },
-                  replace: true,
-                });
-              }}
-              finding={finding}
-              isWakingUp={isWakingUp}
-              wakeElapsedMs={wakeElapsedMs}
-              customServerUrl={customServerUrl}
-              onCustomServerUrl={setCustomServerUrl}
-              onPlay={start}
-            />
-          </Suspense>
-        </Overlay>
-      )}
+      {mode === "online" &&
+        (phase === "lobby" || phase === "connecting") &&
+        !showTutorial &&
+        !serverError && (
+          <Overlay>
+            <Suspense fallback={<p role="status">Opening rooms…</p>}>
+              <RoomLobby
+                initialCode={room || flow.room}
+                busy={busy}
+                isWakingUp={isWakingUp}
+                wakeElapsedMs={wakeElapsedMs}
+                customServerUrl={customServerUrl}
+                onCustomServerUrl={setCustomServerUrl}
+                onCreate={(d) => void startOnline({ create: d })}
+                onJoin={(code) => void startOnline({ join: code })}
+                onCancel={cancelConnecting}
+                onPlayAi={playVsAi}
+              />
+            </Suspense>
+          </Overlay>
+        )}
 
       {serverError && (
         <Overlay dim>
-          <div className="flex h-12 w-12 items-center justify-center rounded-full border-2 border-neon-magenta/40 bg-neon-magenta/10 text-2xl">
+          <div
+            className="flex h-12 w-12 items-center justify-center rounded-full border-2 border-neon-magenta/40 bg-neon-magenta/10 text-2xl"
+            aria-hidden
+          >
             ⚠️
           </div>
-          <h2 className="text-glow mt-4 font-display text-2xl sm:text-3xl">Server Unreachable</h2>
-          <p className="mt-2 max-w-sm text-center text-sm text-muted-foreground">{serverError}</p>
-          <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+          <h2 className="text-glow mt-4 text-center font-display text-2xl sm:text-3xl">
+            {serverError.title}
+          </h2>
+          <p role="alert" className="mt-2 max-w-sm text-center text-sm text-muted-foreground">
+            {serverError.message}
+          </p>
+          <div className="mt-6 flex w-full flex-col gap-3 sm:flex-row sm:justify-center">
+            {serverError.retry && (
+              <button
+                onClick={() => {
+                  const retry = serverError.retry;
+                  setServerError(null);
+                  if (retry) void startOnline(retry);
+                }}
+                className="neon-btn glow-cyan min-h-12 px-6 text-sm font-semibold"
+              >
+                Try again
+              </button>
+            )}
             <button
               onClick={() => {
                 setServerError(null);
-                void startOnline();
+                dispatchFlow({ type: "return-to-lobby" });
               }}
-              className="neon-btn glow-cyan px-6 py-2.5 text-sm font-semibold"
+              className="neon-btn glow-magenta min-h-12 px-6 text-sm font-semibold"
             >
-              Retry
+              Back to rooms
             </button>
             <button
               onClick={playVsAi}
-              className="neon-btn glow-lime px-6 py-2.5 text-sm font-semibold"
+              className="neon-btn glow-lime min-h-12 px-6 text-sm font-semibold"
             >
-              Play offline vs AI
+              Play vs AI
             </button>
           </div>
         </Overlay>
@@ -1302,6 +1350,14 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
             onAngle={(a) => (inputRef.current.joyAngle = a)}
             onBoost={(b) => (inputRef.current.boost = b)}
           />
+        )}
+
+      {mode === "online" &&
+        (phase === "playing" || phase === "dead") &&
+        (onlineMenuOpen || phase === "dead") && (
+          <div className="absolute inset-safe-top left-1/2 z-[60] mt-16 -translate-x-1/2">
+            <RoomBadge getRoom={getRoom} youId={getYouId} />
+          </div>
         )}
 
       {((mode === "ai" && phase === "paused" && paused) ||
@@ -1417,12 +1473,14 @@ const ConnectionStatusOverlay = memo(function ConnectionStatusOverlay({
   mode,
   showHud,
   statusRef,
+  errorMessage,
   onReconnect,
   onPlayOffline,
 }: {
   mode: Mode;
   showHud: boolean;
   statusRef: { current: ConnectionStatus };
+  errorMessage: string | null;
   onReconnect: () => void;
   onPlayOffline: () => void;
 }) {
@@ -1452,7 +1510,7 @@ const ConnectionStatusOverlay = memo(function ConnectionStatusOverlay({
       </div>
       <h2 className="text-glow mt-4 font-display text-2xl sm:text-3xl">Connection Lost</h2>
       <p className="mt-2 max-w-sm text-center text-sm text-muted-foreground">
-        Disconnected from the multiplayer server.
+        {errorMessage ?? "Lost the connection to the room server."}
       </p>
       <div className="mt-6 flex flex-col gap-3 sm:flex-row">
         <button
@@ -1465,12 +1523,42 @@ const ConnectionStatusOverlay = memo(function ConnectionStatusOverlay({
           onClick={onPlayOffline}
           className="neon-btn glow-lime px-6 py-2.5 text-sm font-semibold"
         >
-          Play offline vs AI
+          Play vs AI
         </button>
       </div>
     </Overlay>
   );
 });
+
+/** Friendly title/message (and whether retrying makes sense) for a failed room connection. */
+function describeRoomError(
+  error: unknown,
+  target: RoomTarget,
+): { title: string; message: string; retry: RoomTarget | null } {
+  if (error instanceof RoomConnectionError) {
+    switch (error.code) {
+      case "ROOM_NOT_FOUND":
+        return { title: "Room not found", message: error.message, retry: null };
+      case "ROOM_FULL":
+        return { title: "Room is full", message: error.message, retry: target };
+      case "INVALID_CODE":
+        return { title: "Invalid code", message: error.message, retry: null };
+      case "SERVER_FULL":
+        return { title: "Server busy", message: error.message, retry: target };
+      default:
+        return { title: "Server unreachable", message: error.message, retry: target };
+    }
+  }
+  if (error instanceof DOMException && error.name === "AbortError") {
+    return { title: "Cancelled", message: "Connection cancelled.", retry: target };
+  }
+  const detail = error instanceof Error ? error.message : "";
+  return {
+    title: "Server unreachable",
+    message: `Couldn't reach the room server. ${detail || "Check your connection and try again."} You can still play vs AI.`,
+    retry: target,
+  };
+}
 
 const LiveGameHud = memo(function LiveGameHud({
   hudRef,
