@@ -138,6 +138,8 @@ On a plain-`http://` LAN address browsers block the clipboard, so the Share
 button shows the code to read out instead; on `https://` and in the Android app
 it copies or opens the share sheet.
 
+If port 3000 is taken, run `PORT=3100 npm run server:dev` and start Vite with
+`VITE_ROOM_SERVER_PORT=3100 npm run dev` (the LAN fallback keeps working).
 To point a dev build at a different server, set `VITE_WS_URL` (and optionally
 `VITE_HTTP_URL`) in `.env.local`, or enter the address under **Rooms →
 Advanced**. Outside `--dev` the server only accepts the exact origins in
@@ -148,6 +150,7 @@ Advanced**. Outside `--dev` the server only accepts the exact origins in
 | Variable                    | Used by               | Default / behavior                                                                                                                                                                     |
 | --------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `VITE_WS_URL`               | Client build          | The room server. In development it falls back to `ws://<page host>:3000`. Production builds need a secure `wss://` URL, otherwise Rooms shows "no room server configured". |
+| `VITE_ROOM_SERVER_PORT`     | Client dev build      | Port for the development fallback `ws://<page host>:<port>`; default `3000`.                                                                                                           |
 | `VITE_HTTP_URL`             | Client build          | Derived from the WebSocket origin (`wss` → `https`, `ws` → `http`) when unset; used for health/info endpoints.                                                                         |
 | `VITE_ERROR_REPORT_URL`     | Client build          | Optional error-report POST endpoint; unset means reports stay in console/on-device.                                                                                                    |
 | `VITE_TARGET`               | Client build          | `vite.app.config.ts` defines it as `app` for the static app build. It is not otherwise required.                                                                                       |

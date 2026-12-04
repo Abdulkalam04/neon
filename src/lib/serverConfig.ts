@@ -63,7 +63,8 @@ export function devRoomServerUrl(): string {
       ? window.location.hostname
       : "localhost";
   const safeHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return `ws://${safeHost}:${DEV_ROOM_SERVER_PORT}`;
+  const port = Number(env["VITE_ROOM_SERVER_PORT"]) || DEV_ROOM_SERVER_PORT;
+  return `ws://${safeHost}:${port}`;
 }
 
 /**

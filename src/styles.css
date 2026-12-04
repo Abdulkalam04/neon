@@ -750,3 +750,119 @@
     animation: none;
   }
 }
+
+/* Home ----------------------------------------------------------------- */
+.home-big-button {
+  min-height: clamp(4.25rem, 9vh, 5.5rem);
+  font-size: clamp(1.35rem, 2.4vw, 1.9rem);
+  letter-spacing: 0.12em;
+}
+.home-big-sub {
+  margin-top: 0.2rem;
+  font-family: "Chakra Petch", system-ui, sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: color-mix(in oklab, var(--foreground) 88%, transparent);
+}
+.home-skin-card {
+  min-height: 4rem;
+}
+.home-skin-preview {
+  display: block;
+  width: 3rem;
+  height: 3.6rem;
+  flex: none;
+  overflow: hidden;
+  border-radius: 0.6rem;
+  background: rgb(3 8 22 / 70%);
+  pointer-events: none;
+}
+.home-title-line {
+  display: inline-block;
+  background: linear-gradient(
+    100deg,
+    var(--neon-cyan) 0%,
+    var(--neon-magenta) 40%,
+    var(--neon-lime) 60%,
+    var(--neon-cyan) 100%
+  );
+  background-size: 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 18px color-mix(in oklab, var(--neon-cyan) 45%, transparent));
+  animation:
+    title-in 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both,
+    title-sheen 7s linear 700ms infinite;
+}
+.home-title-line-2 {
+  animation-delay: 120ms, 820ms;
+}
+@keyframes title-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) skewX(-6deg);
+    letter-spacing: 0.25em;
+  }
+}
+@keyframes title-sheen {
+  to {
+    background-position: -250% 0;
+  }
+}
+.home-actions > a {
+  animation: float-in 520ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.home-actions > a:nth-child(2) {
+  animation-delay: 70ms;
+}
+.home-actions > a:nth-child(3) {
+  animation-delay: 140ms;
+}
+.hint-desktop {
+  display: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .hint-desktop {
+    display: inline;
+  }
+  .hint-touch {
+    display: none;
+  }
+}
+
+/* Very large screens: scale the whole UI so it stays readable at 4K. */
+@media (min-width: 2200px) {
+  html {
+    font-size: 125%;
+  }
+}
+@media (min-width: 3200px) {
+  html {
+    font-size: 160%;
+  }
+}
+/* Tiny phones (360 px): keep the big buttons and HUD from crowding. */
+@media (max-width: 380px) {
+  .home-big-button {
+    min-height: 3.75rem;
+    font-size: 1.2rem;
+  }
+  .hud-card {
+    padding: 0.35rem 0.5rem;
+  }
+}
+
+/* Reduced motion: OS setting or the in-game toggle. */
+@media (prefers-reduced-motion: reduce) {
+  .home-title-line,
+  .home-actions > a {
+    animation: none;
+  }
+}
+[data-reduce-motion="true"] .home-title-line,
+[data-reduce-motion="true"] .home-actions > a {
+  animation: none;
+}
