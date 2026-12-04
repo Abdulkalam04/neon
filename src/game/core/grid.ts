@@ -62,3 +62,25 @@ export function gridQuery(
     }
   }
 }
+
+/** Calls fn for every payload in cells overlapping the axis-aligned rectangle. */
+export function gridQueryRect(
+  g: Grid,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  fn: (value: number) => void,
+) {
+  const x0 = Math.floor((minX + g.offset) / g.cell),
+    x1 = Math.floor((maxX + g.offset) / g.cell);
+  const y0 = Math.floor((minY + g.offset) / g.cell),
+    y1 = Math.floor((maxY + g.offset) / g.cell);
+  for (let cy = y0; cy <= y1; cy++) {
+    for (let cx = x0; cx <= x1; cx++) {
+      const list = g.cells.get(key(g, cx, cy));
+      if (!list) continue;
+      for (let i = 0; i < list.length; i++) fn(list[i]!);
+    }
+  }
+}

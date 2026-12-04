@@ -1,12 +1,38 @@
 import type { ClientMessage, ServerMessage } from "../../../shared/protocol";
 import { addAppStateListener, addNetworkStatusListener } from "@/lib/platform";
 import { reconnectDelay, validateServerUrl } from "@/lib/serverConfig";
-import type { ConnectionStatus, GameConnection, NetSnapshot, RegionId, SnakeSkin } from "./types";
+import { applyOrbDelta, createOrbStore } from "./orbSync";
+import type {
+  ConnectionStatus,
+  GameConnection,
+  NetSnapshot,
+  RegionId,
+  SnakeSkin,
+  WireSnapshot,
+} from "./types";
+
+/** Rebuilds a full snapshot (all known orbs) from a wire snapshot with an orb delta. */
+export function wireToSnapshot(
+  store: ReturnType<typeof createOrbStore>,
+  wire: WireSnapshot,
+): NetSnapshot {
+  const orbs = applyOrbDelta(store, wire.orbAdd, wire.orbRemove, wire.orbReset === true);
+  return {
+    tick: wire.tick,
+    worldRadius: wire.worldRadius,
+    youId: wire.youId,
+    snakes: wire.snakes,
+    orbs,
+    events: wire.events,
+    leaderboard: wire.leaderboard,
+  };
+}
 
 export class WebSocketConnection implements GameConnection {
   private readonly url: string;
   private readonly region: RegionId;
   private ws: WebSocket | null = null;
+  private readonly orbStore = createOrbStore();
   private status: ConnectionStatus = "disconnected";
   private ping = 0;
   private stateCbs: ((s: NetSnapshot) => void)[] = [];
@@ -214,6 +240,7 @@ export class WebSocketConnection implements GameConnection {
       }
 
       if (msg.t === "welcome") {
+        this.orbStore.byId.clear();
         this.hasConnected = true;
         this.reconnectAttempts = 0;
         if (!resolved) {
@@ -227,7 +254,8 @@ export class WebSocketConnection implements GameConnection {
           resolved = true;
           resolve?.();
         }
-        this.stateCbs.forEach((cb) => cb(msg));
+        const snapshot = wireToSnapshot(this.orbStore, msg);
+        this.stateCbs.forEach((cb) => cb(snapshot));
       } else if (msg.t === "pong") {
         this.ping = Math.max(1, Math.round(performance.now() - msg.ts));
         this.statusCbs.forEach((cb) => cb(this.status, this.ping));

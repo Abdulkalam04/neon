@@ -1,5 +1,11 @@
 import type { GameEvent, Orb } from "../src/game/core/types";
-import type { LeaderboardEntry, NetSnapshot, NetSnake, SnakeSkin } from "../src/game/net/types";
+import type {
+  LeaderboardEntry,
+  NetSnapshot,
+  NetSnake,
+  SnakeSkin,
+  WireSnapshot,
+} from "../src/game/net/types";
 
 export type ClientMessage =
   | {
@@ -14,8 +20,8 @@ export type ClientMessage =
 
 export type ServerMessage =
   | { t: "welcome"; youId: number; worldRadius: number }
-  | ({ t: "state" } & NetSnapshot)
+  | ({ t: "state" } & WireSnapshot)
   | { t: "pong"; ts: number }
   | { t: "error"; message: string };
 
-export type { GameEvent, LeaderboardEntry, NetSnapshot, NetSnake, Orb, SnakeSkin };
+export type { GameEvent, LeaderboardEntry, NetSnapshot, NetSnake, Orb, SnakeSkin, WireSnapshot };

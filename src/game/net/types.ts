@@ -40,6 +40,17 @@ export interface NetSnapshot {
   leaderboard?: LeaderboardEntry[] | undefined;
 }
 
+/**
+ * What actually goes over the wire for a room snapshot: orbs are streamed as a
+ * delta (see orbSync.ts). The connection turns it back into a NetSnapshot.
+ */
+export interface WireSnapshot extends Omit<NetSnapshot, "orbs"> {
+  orbAdd: Orb[];
+  orbRemove: number[];
+  /** True on the first snapshot after (re)joining: forget all known orbs. */
+  orbReset?: boolean | undefined;
+}
+
 export interface GameConnection {
   connect(name: string, skin: SnakeSkin, roomCode?: string | undefined): Promise<void>;
   sendInput(angle: number | null, boost: boolean): void;

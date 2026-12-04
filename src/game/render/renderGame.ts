@@ -1,4 +1,14 @@
-import { CFG, snakeRadius, type GameState, type Orb, type Snake, type Vec } from "@/game/core";
+import {
+  CFG,
+  MAX_ORB_RADIUS,
+  snakeRadius,
+  type GameState,
+  type Orb,
+  type Snake,
+  type Vec,
+} from "@/game/core";
+import { gridQueryRect } from "@/game/core/grid";
+import { getOrbIndex } from "@/game/core/orbIndex";
 import {
   drawSnake,
   type DrawSnakeOptions,
@@ -68,6 +78,41 @@ export function snapCamera(cam: Camera, state: GameState, view: View) {
   cam.x = p.body[0]!.x;
   cam.y = p.body[0]!.y;
   cam.zoom = base * growthZoomFactor(p.length);
+}
+
+/** Food is never drawn smaller than this many CSS pixels (core radius), at any zoom. */
+export const MIN_FOOD_SCREEN_RADIUS = 2.6;
+
+/**
+ * Collects every orb whose centre lies inside the rectangle, split into
+ * ordinary food and death drops. No count cap of any kind: what is on screen
+ * is drawn. Uses the per-tick spatial orb index instead of scanning all orbs.
+ */
+export function collectVisibleOrbs(
+  state: GameState,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  normalOut: Orb[],
+  deathOut: Orb[],
+) {
+  normalOut.length = 0;
+  deathOut.length = 0;
+  const orbs = state.orbs;
+  gridQueryRect(getOrbIndex(state), minX, minY, maxX, maxY, (i) => {
+    const o = orbs[i];
+    if (!o || o.x < minX || o.x > maxX || o.y < minY || o.y > maxY) return;
+    if (o.kind === "death") deathOut.push(o);
+    else normalOut.push(o);
+  });
+}
+
+/** 0..1 scale-in for freshly spawned food so it appears smoothly instead of popping. */
+export function orbPopIn(o: Orb, tick: number): number {
+  if (o.born === undefined || o.kind === "death") return 1;
+  const age = (tick - o.born) / 18;
+  return age >= 1 ? 1 : Math.max(0.15, age);
 }
 
 /** Compensates for camera zoom while keeping the starting-size rendering unchanged. */
@@ -221,45 +266,37 @@ export function renderGame(
   ctx.setLineDash([]);
   ctx.restore();
 
-  // Orbs (cached glow sprites, culled to the viewport)
+  // Food: EVERY orb in the viewport (+ margin) is drawn, above the floor and
+  // below all snakes. Culling uses the spatial orb index (only on-screen grid
+  // cells are visited); sprites are cached per hue and blitted additively.
+  const t = opts.time;
+  const orbScale = orbScreenScale(cam.zoom, cam.baseZoom);
+  const margin = Math.max(MAX_ORB_RADIUS * 4, 40 / cam.zoom);
+  collectVisibleOrbs(
+    state,
+    left - margin,
+    top - margin,
+    right + margin,
+    bottom + margin,
+    visibleNormalOrbs,
+    visibleDeathOrbs,
+  );
   ctx.save();
   ctx.globalCompositeOperation = "lighter";
-  const t = opts.time;
-  const low = false;
-  const orbScale = orbScreenScale(cam.zoom, cam.baseZoom);
-  visibleNormalOrbs.length = 0;
-  visibleDeathOrbs.length = 0;
-  for (let i = 0; i < state.orbs.length; i++) {
-    const o = state.orbs[i]!;
-    if (o.kind === "death") {
-      const cullMargin = Math.max(o.r * 4, 22 / cam.zoom);
-      if (
-        o.x >= left - cullMargin &&
-        o.x <= right + cullMargin &&
-        o.y >= top - cullMargin &&
-        o.y <= bottom + cullMargin
-      ) {
-        visibleDeathOrbs.push(o);
-      }
-    } else if (o.x >= left - 20 && o.x <= right + 20 && o.y >= top - 20 && o.y <= bottom + 20) {
-      visibleNormalOrbs.push(o);
-    }
-  }
+  const minCore = MIN_FOOD_SCREEN_RADIUS / cam.zoom;
   for (let i = 0; i < visibleNormalOrbs.length; i++) {
     const o = visibleNormalOrbs[i]!;
-    const pulse = 0.85 + 0.15 * Math.sin(t / 300 + o.id);
-    if (low) {
-      ctx.fillStyle = `hsl(${o.hue} 100% 66%)`;
-      ctx.beginPath();
-      ctx.arc(o.x, o.y, o.r * orbScale * pulse, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      const s = o.r * 5.2 * orbScale * pulse;
-      ctx.drawImage(orbSprite(o.hue), o.x - s / 2, o.y - s / 2, s, s);
-    }
+    const pulse = 0.88 + 0.12 * Math.sin(t / 280 + o.id);
+    const grow = orbPopIn(o, state.tick);
+    const core = Math.max(minCore, o.r * orbScale) * pulse * grow;
+    const s = core * 5.2;
+    ctx.drawImage(orbSprite(o.hue), o.x - s / 2, o.y - s / 2, s, s);
   }
-  visibleNormalOrbs.length = 0;
+  for (let i = 0; i < visibleDeathOrbs.length; i++)
+    drawDeathOrb(ctx, visibleDeathOrbs[i]!, state.tick, t, false, orbScale, cam.zoom);
   ctx.restore();
+  visibleNormalOrbs.length = 0;
+  visibleDeathOrbs.length = 0;
 
   // Snakes (player last so it's on top).
   orderedSnakes.length = 0;
@@ -298,14 +335,6 @@ export function renderGame(
     snakeDrawOptions.particles = profile.boostParticles;
     drawSnake(ctx, sk, ptsBuffer, snakeDrawOptions);
   }
-
-  // Keep the full death drop visible even where it overlaps a living snake.
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-  for (let i = 0; i < visibleDeathOrbs.length; i++)
-    drawDeathOrb(ctx, visibleDeathOrbs[i]!, state.tick, t, low, orbScale, cam.zoom);
-  ctx.restore();
-  visibleDeathOrbs.length = 0;
 
   if (boostingPlayer) {
     const head = boostingPlayer.body[0]!;
@@ -670,9 +699,10 @@ function orbSprite(hue: number): HTMLCanvasElement {
     c.width = c.height = 64;
     const g = c.getContext("2d")!;
     const grad = g.createRadialGradient(32, 32, 1, 32, 32, 32);
-    grad.addColorStop(0, `hsla(${key} 100% 72% / 1)`);
-    grad.addColorStop(0.3, `hsl(${key} 100% 66%)`);
-    grad.addColorStop(0.45, `hsla(${key} 100% 60% / 0.35)`);
+    grad.addColorStop(0, `hsla(${key} 100% 92% / 1)`);
+    grad.addColorStop(0.18, `hsl(${key} 100% 72%)`);
+    grad.addColorStop(0.3, `hsl(${key} 100% 62%)`);
+    grad.addColorStop(0.46, `hsla(${key} 100% 60% / 0.34)`);
     grad.addColorStop(1, `hsla(${key} 100% 60% / 0)`);
     g.fillStyle = grad;
     g.fillRect(0, 0, 64, 64);

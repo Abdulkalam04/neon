@@ -1,4 +1,4 @@
-import { CFG, DIFFICULTY, segmentSpacing, snakeRadius } from "./config";
+import { CFG, DIFFICULTY, foodRadius, segmentSpacing, snakeRadius } from "./config";
 import { rand, randPick, randRange } from "./rng";
 import type { Difficulty, GameState, Orb, Snake, Vec } from "./types";
 
@@ -64,7 +64,9 @@ export function createGame(opts: CreateGameOptions): GameState {
     respawnAt: [],
     minTotalSnakes: opts.minTotalSnakes,
   };
-  for (let i = 0; i < CFG.orbTarget; i++) spawnFood(state);
+  for (let i = 0; i < CFG.orbTarget; i++) spawnFood(state, false);
+  // The initial field is already there when the game starts: no pop-in animation.
+  for (const orb of state.orbs) orb.born = undefined;
   if (!opts.noPlayer) {
     const player = spawnSnake(state, {
       name: opts.playerName || "Player",
@@ -192,11 +194,9 @@ export function addOrb(
   r?: number,
   kind?: "food" | "death",
 ): Orb {
-  const orb: Orb = { id: state.nextId++, x, y, value, hue, r: r ?? 3 + value * 5 };
-  if (kind === "death") {
-    orb.kind = "death";
-    orb.born = state.tick;
-  }
+  const orb: Orb = { id: state.nextId++, x, y, value, hue, r: r ?? foodRadius(value) };
+  orb.born = state.tick;
+  if (kind === "death") orb.kind = "death";
   state.orbs.push(orb);
   return orb;
 }
@@ -230,8 +230,16 @@ export function dropSnakeFood(state: GameState, snake: Snake): void {
       const samples = ring === 0 ? 1 : directions;
       for (let direction = 0; direction < samples; direction++) {
         const angle = phase + (direction * Math.PI * 2) / directions;
-        const candidateX = point.x + Math.cos(angle) * offset;
-        const candidateY = point.y + Math.sin(angle) * offset;
+        let candidateX = point.x + Math.cos(angle) * offset;
+        let candidateY = point.y + Math.sin(angle) * offset;
+        // Never drop food outside the arena (a snake that dies on the wall used to
+        // leave orbs beyond the boundary where nobody could ever eat them).
+        const maxR = state.worldRadius - radius - 12;
+        const dist = Math.hypot(candidateX, candidateY);
+        if (dist > maxR) {
+          candidateX *= maxR / dist;
+          candidateY *= maxR / dist;
+        }
         const overlaps = occupied.some((orb) => {
           const minDistance = radius + orb.r + 4;
           return (orb.x - candidateX) ** 2 + (orb.y - candidateY) ** 2 < minDistance ** 2;
@@ -249,8 +257,25 @@ export function dropSnakeFood(state: GameState, snake: Snake): void {
   }
 }
 
-export function spawnFood(state: GameState) {
-  const p = randomPointInWorld(state, 0.97);
+/**
+ * Ambient food. Most of it lands uniformly (by area) across the whole arena;
+ * `foodNearSnakeShare` of respawns land in a ring around a random living snake
+ * (never right under its head) so food keeps flowing where people actually play.
+ */
+export function spawnFood(state: GameState, nearSnakes = true) {
+  let p: Vec | null = null;
+  if (nearSnakes && state.snakes.length > 0 && rand(state) < CFG.foodNearSnakeShare) {
+    const s = state.snakes[Math.floor(rand(state) * state.snakes.length)]!;
+    const h = s.alive ? s.body[0] : undefined;
+    if (h) {
+      const a = rand(state) * Math.PI * 2;
+      const d = randRange(state, CFG.foodNearSnakeMin, CFG.foodNearSnakeMax);
+      const x = h.x + Math.cos(a) * d;
+      const y = h.y + Math.sin(a) * d;
+      if (Math.hypot(x, y) < state.worldRadius * 0.97) p = { x, y };
+    }
+  }
+  p ??= randomPointInWorld(state, 0.97);
   const value = randRange(state, 0.2, 1);
   addOrb(state, p.x, p.y, value, Math.floor(rand(state) * 360));
 }

@@ -5,7 +5,17 @@ export const DT = 1 / TICK_RATE;
 
 export const CFG = {
   worldRadius: 3000, // 6000 x 6000 world
-  orbTarget: 1400,
+  /**
+   * Ambient food kept in the arena (death drops excluded). 3600 on a 3000-radius
+   * circle is ~180 orbs in a 1600x900 view — plentiful, Slither-like.
+   */
+  orbTarget: 3600,
+  /** Ambient food spawned per tick while below orbTarget. */
+  foodSpawnPerTick: 12,
+  /** Share of respawned food placed around a living snake (so food keeps flowing near players). */
+  foodNearSnakeShare: 0.3,
+  foodNearSnakeMin: 260,
+  foodNearSnakeMax: 1100,
   startLength: 20,
   minBoostLength: 14,
   speed: 190, // px/s
@@ -58,3 +68,30 @@ export const DIFFICULTY: Record<Difficulty, DifficultyProfile> = {
 export const snakeRadius = (length: number) =>
   Math.min(90, 11.6 + 0.9 * Math.pow(Math.max(length - 20, 0), 0.6));
 export const segmentSpacing = (radius: number) => radius * 0.45;
+
+/** Ordinary food radius for a value in 0.2..1 (see addOrb). */
+export const foodRadius = (value: number) => 3 + value * 5;
+/** Largest radius any orb can have: eat/magnet queries must reach at least this far. */
+export const MAX_ORB_RADIUS = Math.max(CFG.deathOrbMaxRadius, foodRadius(1));
+
+/**
+ * World units visible across the shorter screen axis at spawn size. Shared by
+ * the client camera and by the server's snapshot area so they always agree.
+ */
+export const REFERENCE_VISIBLE_WORLD = 900;
+export const MIN_GROWTH_ZOOM = 0.5;
+
+/** Camera zoom multiplier for a snake of this length (bigger snake => sees more). */
+export function growthZoomFactor(length: number): number {
+  const ratio = snakeRadius(CFG.startLength) / snakeRadius(Math.max(length, CFG.startLength));
+  return Math.max(MIN_GROWTH_ZOOM, Math.pow(ratio, 0.3));
+}
+
+/**
+ * Radius around a snake's head that any screen can show (up to a 21:9 screen),
+ * plus a margin. The server streams orbs/snakes inside it.
+ */
+export function viewRadiusFor(length: number): number {
+  const halfDiagonal = (REFERENCE_VISIBLE_WORLD / 2) * Math.hypot(1, 21 / 9);
+  return halfDiagonal / growthZoomFactor(length) + 250;
+}

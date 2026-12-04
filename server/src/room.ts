@@ -7,8 +7,10 @@ import {
   removeSnake,
   update,
 } from "../../src/game/core";
-import type { GameEvent, GameState, Inputs, PlayerInput } from "../../src/game/core/types";
-import type { NetSnapshot, NetSnake, SnakeSkin } from "../../src/game/net/types";
+import { CFG, viewRadiusFor } from "../../src/game/core/config";
+import type { GameEvent, GameState, Inputs, Orb, PlayerInput } from "../../src/game/core/types";
+import type { NetSnake, SnakeSkin, WireSnapshot } from "../../src/game/net/types";
+import { createOrbView, diffOrbs, type OrbView } from "../../src/game/net/orbSync";
 import type { ServerMessage } from "../../shared/protocol";
 import { clampAngle, hexToHue } from "./validation";
 
@@ -21,10 +23,14 @@ export interface ConnectedClient {
   inputCountThisSec: number;
   pendingEvents: GameEvent[];
   lastKnownHead: { x: number; y: number };
+  lastKnownLength: number;
+  /** Orbs this client has been sent (delta streaming). */
+  orbView: OrbView;
+  orbReset: boolean;
 }
 
-const VIEW_RADIUS = 2500;
-const VIEW_RADIUS_SQ = VIEW_RADIUS * VIEW_RADIUS;
+/** Extra distance beyond the visible radius for snake bodies (they enter from off-screen). */
+const SNAKE_VIEW_MARGIN = 500;
 const SIM_TICK_RATE = 60;
 const SNAPSHOT_HZ = 20;
 const MAX_INPUTS_PER_SEC = 120;
@@ -85,6 +91,9 @@ export class Room {
       inputCountThisSec: 0,
       pendingEvents: [],
       lastKnownHead: { x: 0, y: 0 },
+      lastKnownLength: CFG.startLength,
+      orbView: createOrbView(),
+      orbReset: true,
     };
 
     this.clients.set(snakeId, client);
@@ -196,51 +205,55 @@ export class Room {
       score: Math.floor(s.length * 10),
     }));
 
+    const orbsById = new Map<number, Orb>();
+    for (const orb of this.state.orbs) orbsById.set(orb.id, orb);
+
     for (const [snakeId, client] of this.clients.entries()) {
       if (client.ws.readyState !== client.ws.OPEN) continue;
 
       const mySnake = this.state.snakes.find((s) => s.id === snakeId);
       if (mySnake && mySnake.body.length > 0) {
         client.lastKnownHead = { x: mySnake.body[0]!.x, y: mySnake.body[0]!.y };
+        client.lastKnownLength = mySnake.length;
       }
       const h = client.lastKnownHead;
+      const radius = viewRadiusFor(client.lastKnownLength);
+      const snakeRadiusSq = (radius + SNAKE_VIEW_MARGIN) ** 2;
 
-      // Filter snakes within ~2500 units of player head, always include client's own snake
+      // A snake is sent when its head OR any part of its body is near the
+      // player, so long bodies crossing the screen never pop in late.
       const nearbySnakes: NetSnake[] = [];
       for (const s of this.state.snakes) {
         const isSelf = s.id === snakeId;
-        const head = s.body[0];
-        if (isSelf || (head && (head.x - h.x) ** 2 + (head.y - h.y) ** 2 <= VIEW_RADIUS_SQ)) {
-          nearbySnakes.push({
-            id: s.id,
-            name: s.name,
-            isPlayer: isSelf,
-            hue: s.hue,
-            skinIndex: s.skinIndex,
-            alive: s.alive,
-            angle: s.angle,
-            body: s.body.map((p) => ({ x: p.x, y: p.y })),
-            length: s.length,
-            boosting: s.boosting,
-            kills: s.kills,
-          });
-        }
+        if (!isSelf && !snakeNear(s.body, h.x, h.y, snakeRadiusSq)) continue;
+        nearbySnakes.push({
+          id: s.id,
+          name: s.name,
+          isPlayer: isSelf,
+          hue: s.hue,
+          skinIndex: s.skinIndex,
+          alive: s.alive,
+          angle: s.angle,
+          body: s.body.map((p) => ({ x: p.x, y: p.y })),
+          length: s.length,
+          boosting: s.boosting,
+          kills: s.kills,
+        });
       }
 
-      // Filter orbs within ~2500 units of player head
-      const nearbyOrbs = this.state.orbs.filter(
-        (o) => (o.x - h.x) ** 2 + (o.y - h.y) ** 2 <= VIEW_RADIUS_SQ,
-      );
-
-      const snapshot: NetSnapshot = {
+      const delta = diffOrbs(client.orbView, this.state.orbs, orbsById, h.x, h.y, radius);
+      const snapshot: WireSnapshot = {
         tick: this.state.tick,
         worldRadius: this.state.worldRadius,
         youId: snakeId,
         snakes: nearbySnakes,
-        orbs: nearbyOrbs,
+        orbAdd: delta.add,
+        orbRemove: delta.remove,
+        ...(client.orbReset ? { orbReset: true } : {}),
         events: client.pendingEvents,
         leaderboard,
       };
+      client.orbReset = false;
       client.pendingEvents = [];
 
       const msg: ServerMessage = {
@@ -272,4 +285,16 @@ export class Room {
     this.clients.clear();
     this.inputs = {};
   }
+}
+
+function snakeNear(body: readonly { x: number; y: number }[], x: number, y: number, rSq: number) {
+  const n = body.length;
+  if (n === 0) return false;
+  const step = Math.max(1, Math.floor(n / 24));
+  for (let i = 0; i < n; i += step) {
+    const p = body[i]!;
+    if ((p.x - x) ** 2 + (p.y - y) ** 2 <= rSq) return true;
+  }
+  const tail = body[n - 1]!;
+  return (tail.x - x) ** 2 + (tail.y - y) ** 2 <= rSq;
 }

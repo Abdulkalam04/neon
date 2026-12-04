@@ -1,5 +1,5 @@
 import { thinkBots, type WorldGrids } from "./ai";
-import { CFG, DIFFICULTY, segmentSpacing, snakeRadius } from "./config";
+import { CFG, DIFFICULTY, MAX_ORB_RADIUS, segmentSpacing, snakeRadius } from "./config";
 import { clearGrid, createGrid, gridInsert, gridQuery } from "./grid";
 import { rand } from "./rng";
 import { addOrb, dropSnakeFood, spawnBot, spawnFood } from "./state";
@@ -95,7 +95,8 @@ export function update(state: GameState, inputs: Inputs, dt: number): GameState 
   expireDeathOrbs(state);
   let ambient = 0;
   for (const o of state.orbs) if (o.kind !== "death") ambient++;
-  for (let i = 0; i < 6 && ambient < CFG.orbTarget; i++, ambient++) spawnFood(state);
+  for (let i = 0; i < CFG.foodSpawnPerTick && ambient < CFG.orbTarget; i++, ambient++)
+    spawnFood(state);
 
   return state;
 }
@@ -215,7 +216,10 @@ function eatFood(state: GameState, grids: WorldGrids, eaten: Set<number>) {
     if (!s.alive) continue;
     const h = s.body[0]!;
     const reach = snakeRadius(s.length) + 10;
-    gridQuery(grids.orbs, h.x, h.y, reach + 10, (oi) => {
+    // The eat test is `distance < reach + o.r`, so the query must cover the
+    // biggest orb radius (death drops reach 26 px). It used to be `reach + 10`,
+    // which silently skipped big death orbs whose centre sat in a farther cell.
+    gridQuery(grids.orbs, h.x, h.y, reach + MAX_ORB_RADIUS, (oi) => {
       if (eaten.has(oi)) return;
       const o = state.orbs[oi]!;
       const rr = reach + o.r;
