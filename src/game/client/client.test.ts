@@ -13,6 +13,7 @@ import {
   baseZoomFor,
   growthZoomFactor,
   MAX_DEVICE_PIXEL_RATIO,
+  MIN_GROWTH_ZOOM,
   REFERENCE_VISIBLE_WORLD,
   visibleWorld,
 } from "./viewport";
@@ -49,7 +50,7 @@ describe("device-independent camera", () => {
   it("zooms out as the snake grows, bounded", () => {
     expect(growthZoomFactor(CFG.startLength)).toBe(1);
     expect(growthZoomFactor(500)).toBeLessThan(1);
-    expect(growthZoomFactor(CFG.maxSegments)).toBeGreaterThanOrEqual(0.5);
+    expect(growthZoomFactor(CFG.maxSegments)).toBeGreaterThanOrEqual(MIN_GROWTH_ZOOM);
   });
 
   it("keeps the world framing on resize / rotation and eases frame-rate independently", () => {

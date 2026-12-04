@@ -427,8 +427,11 @@ describe("constant AI population", () => {
     expect(bots()).toBe(target);
     for (let i = 0; i < 5; i++) addPlayerSnake(s, `p${i}`, 100);
     expect(bots()).toBe(target);
-    for (let i = 0; i < 600; i++) update(s, {}, DT);
-    expect(bots()).toBeGreaterThanOrEqual(target - 2); // a few may be mid-respawn
+    for (let i = 0; i < 600; i++) {
+      update(s, {}, DT);
+      // Every missing bot is queued to respawn: never more, never fewer.
+      expect(bots() + s.respawnAt.length).toBe(target);
+    }
     for (let i = 0; i < 300; i++) update(s, {}, DT);
     // Never more than the target (no extra bots spawned to "fill" for anyone).
     expect(bots()).toBeLessThanOrEqual(target);

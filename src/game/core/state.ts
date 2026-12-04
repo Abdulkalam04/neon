@@ -1,4 +1,11 @@
-import { CFG, DIFFICULTY, foodRadius, segmentSpacing, snakeRadius } from "./config";
+import {
+  bodySegmentCount,
+  CFG,
+  DIFFICULTY,
+  foodRadius,
+  segmentSpacing,
+  snakeRadius,
+} from "./config";
 import { rand, randPick, randRange } from "./rng";
 import type { Difficulty, GameState, Orb, Snake, Vec } from "./types";
 
@@ -136,7 +143,7 @@ export function spawnSnake(
   const angle = rand(state) * Math.PI * 2;
   const sp = segmentSpacing(snakeRadius(length));
   const body: Vec[] = [];
-  for (let i = 0; i < Math.floor(length); i++) {
+  for (let i = 0; i < bodySegmentCount(length); i++) {
     body.push({ x: o.at.x - Math.cos(angle) * sp * i, y: o.at.y - Math.sin(angle) * sp * i });
   }
   const snake: Snake = {
@@ -203,7 +210,8 @@ export function dropSnakeFood(state: GameState, snake: Snake): void {
   const mass = (snake.length + snake.growth) * CFG.deathOrbShare;
   const count = Math.max(
     CFG.deathOrbMin,
-    Math.min(CFG.deathOrbMax, Math.round(snake.body.length / 3)),
+    // From length, not body points: long bodies have relatively fewer points.
+    Math.min(CFG.deathOrbMax, Math.round(snake.length / 3)),
   );
   const value = mass / count;
   const baseRadius = Math.min(CFG.deathOrbMaxRadius, CFG.deathOrbBaseRadius + Math.sqrt(value) * 4);

@@ -454,39 +454,40 @@ export function renderGame(
 
   // Names
   ctx.textAlign = "center";
-  ctx.font = `600 ${Math.round(13 / Math.max(cam.zoom, 0.6))}px 'Chakra Petch', sans-serif`;
+  ctx.font = `600 ${Math.round(13 / cam.zoom)}px 'Chakra Petch', sans-serif`;
   for (const s of ordered) {
     const hd = s.body[0]!;
     if (hd.x < left || hd.x > right || hd.y < top || hd.y > bottom) continue;
     const label = s.name;
     {
-      const width = ctx.measureText(label).width + 12 / Math.max(cam.zoom, 0.6);
+      const width = ctx.measureText(label).width + 12 / cam.zoom;
       ctx.fillStyle = "rgba(3,6,16,0.72)";
       ctx.fillRect(
         hd.x - width / 2,
-        hd.y - snakeRadius(s.length) - 25 / Math.max(cam.zoom, 0.6),
+        hd.y - snakeRadius(s.length) - 25 / cam.zoom,
         width,
-        18 / Math.max(cam.zoom, 0.6),
+        18 / cam.zoom,
       );
     }
     ctx.fillStyle = s.isPlayer ? "rgba(255,255,255,0.98)" : "rgba(220,230,255,0.82)";
     ctx.strokeStyle = "rgba(0,0,0,0.9)";
-    ctx.lineWidth = 2 / Math.max(cam.zoom, 0.6);
-    ctx.strokeText(label, hd.x, hd.y - snakeRadius(s.length) - 12);
-    ctx.fillText(label, hd.x, hd.y - snakeRadius(s.length) - 12);
+    ctx.lineWidth = 2 / cam.zoom;
+    ctx.strokeText(label, hd.x, hd.y - snakeRadius(s.length) - 12 / cam.zoom);
+    ctx.fillText(label, hd.x, hd.y - snakeRadius(s.length) - 12 / cam.zoom);
   }
 
   // Floating "+N" text
   if (opts.floaters?.length) {
-    ctx.font = `700 ${Math.round(16 / Math.max(cam.zoom, 0.6))}px 'Audiowide', sans-serif`;
+    ctx.font = `700 ${Math.round(16 / cam.zoom)}px 'Audiowide', sans-serif`;
     for (const f of opts.floaters) {
       const age = (t - f.born) / 800;
       if (age < 0 || age > 1) continue;
       if (f.x < left - 60 || f.x > right + 60 || f.y < top - 60 || f.y > bottom + 60) continue;
       ctx.globalAlpha = 1 - age;
       ctx.fillStyle = "#9dff3a";
-      ctx.drawImage(orbSprite(110), f.x - 12, f.y - age * 40 - 12, 24, 24);
-      ctx.fillText(f.text, f.x, f.y - age * 40);
+      const k = 1 / cam.zoom; // floaters keep the same on-screen size at any zoom
+      ctx.drawImage(orbSprite(110), f.x - 12 * k, f.y - (age * 40 + 12) * k, 24 * k, 24 * k);
+      ctx.fillText(f.text, f.x, f.y - age * 40 * k);
     }
     ctx.globalAlpha = 1;
   }

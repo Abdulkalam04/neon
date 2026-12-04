@@ -116,6 +116,31 @@ export const snakeRadius = (length: number) =>
 export const segmentSpacing = (radius: number) => radius * 0.45;
 
 /*
+ * Body length in the world. Up to LONG_BODY_FROM it is one segment per length
+ * point (as before). Past that the body keeps getting longer but only gently
+ * (power LONG_BODY_EXPONENT), the way Slither snakes do: a length-1000 snake is
+ * ~3k units long instead of 30k (the arena is 6k wide), so big snakes look
+ * like a bigger version of a small one rather than a screen-filling coil.
+ */
+export const LONG_BODY_FROM = 100;
+export const LONG_BODY_EXPONENT = 0.45;
+
+/** Target length of the body in world units for a snake of this length. */
+export function bodyWorldLength(length: number): number {
+  const l = Math.max(0, length);
+  if (l <= LONG_BODY_FROM) return l * segmentSpacing(snakeRadius(l));
+  const atKnee = LONG_BODY_FROM * segmentSpacing(snakeRadius(LONG_BODY_FROM));
+  return atKnee * Math.pow(l / LONG_BODY_FROM, LONG_BODY_EXPONENT);
+}
+
+/** Number of body points (head included) for a snake of this length. */
+export function bodySegmentCount(length: number): number {
+  const sp = segmentSpacing(snakeRadius(length));
+  const n = Math.floor(Math.min(length, bodyWorldLength(length) / sp + 1e-9));
+  return Math.min(CFG.maxSegments, Math.max(2, n));
+}
+
+/*
  * Body shape shared by the renderer (drawSnake) and the collision code, so a
  * hit happens exactly where bodies visibly touch.
  */
@@ -146,12 +171,18 @@ export const MAX_ORB_RADIUS = Math.max(CFG.deathOrbMaxRadius, foodRadius(1));
  * the client camera and by the server's snapshot area so they always agree.
  */
 export const REFERENCE_VISIBLE_WORLD = 900;
-export const MIN_GROWTH_ZOOM = 0.5;
+export const MIN_GROWTH_ZOOM = 0.3;
+/**
+ * How strongly the camera zooms out as the snake thickens (1 = thickness stays
+ * constant on screen). 0.7 lets a big snake read as big without swallowing
+ * the screen: on-screen width grows ~1.25x at length 100, ~1.6x at 500.
+ */
+export const GROWTH_ZOOM_EXPONENT = 0.7;
 
 /** Camera zoom multiplier for a snake of this length (bigger snake => sees more). */
 export function growthZoomFactor(length: number): number {
   const ratio = snakeRadius(CFG.startLength) / snakeRadius(Math.max(length, CFG.startLength));
-  return Math.max(MIN_GROWTH_ZOOM, Math.pow(ratio, 0.3));
+  return Math.max(MIN_GROWTH_ZOOM, Math.pow(ratio, GROWTH_ZOOM_EXPONENT));
 }
 
 /**

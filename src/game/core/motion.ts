@@ -1,4 +1,4 @@
-import { CFG, segmentSpacing, snakeRadius } from "./config";
+import { bodySegmentCount, CFG, segmentSpacing, snakeRadius } from "./config";
 import type { Snake } from "./types";
 
 const TAU = Math.PI * 2;
@@ -48,10 +48,23 @@ export function advanceBody(s: Snake, dt: number) {
     }
   }
 
-  const n = Math.min(CFG.maxSegments, Math.max(2, Math.floor(s.length)));
+  const n = bodySegmentCount(s.length);
   while (s.body.length < n) {
-    const t = s.body[s.body.length - 1]!;
-    s.body.push({ x: t.x, y: t.y });
+    // Extend the tail along its own direction. Stacking new points on the
+    // last one made the tail unspool from a single spot while eating, which
+    // looked like the snake crawling out of a hole.
+    const last = s.body.length - 1;
+    const t = s.body[last]!;
+    const before = s.body[Math.max(0, last - 1)]!;
+    let dx = t.x - before.x;
+    let dy = t.y - before.y;
+    let d = Math.hypot(dx, dy);
+    if (d < 1e-6) {
+      dx = -Math.cos(s.angle);
+      dy = -Math.sin(s.angle);
+      d = 1;
+    }
+    s.body.push({ x: t.x + (dx / d) * sp, y: t.y + (dy / d) * sp });
   }
   if (s.body.length > n) s.body.length = n;
 }
