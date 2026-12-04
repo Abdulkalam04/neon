@@ -40,11 +40,18 @@ export interface NetSnapshot {
   leaderboard?: LeaderboardEntry[] | undefined;
 }
 
+/** A snake on the wire: body packed by bodyCodec.ts (`b`) with its point count `n`. */
+export interface WireSnake extends Omit<NetSnake, "body"> {
+  b: number[];
+  n: number;
+}
+
 /**
  * What actually goes over the wire for a room snapshot: orbs are streamed as a
  * delta (see orbSync.ts). The connection turns it back into a NetSnapshot.
  */
-export interface WireSnapshot extends Omit<NetSnapshot, "orbs"> {
+export interface WireSnapshot extends Omit<NetSnapshot, "orbs" | "snakes"> {
+  snakes: WireSnake[];
   orbAdd: Orb[];
   orbRemove: number[];
   /** True on the first snapshot after (re)joining: forget all known orbs. */

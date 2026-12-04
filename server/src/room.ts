@@ -9,7 +9,8 @@ import {
 } from "../../src/game/core";
 import { CFG, viewRadiusFor } from "../../src/game/core/config";
 import type { GameEvent, GameState, Inputs, Orb, PlayerInput } from "../../src/game/core/types";
-import type { NetSnake, SnakeSkin, WireSnapshot } from "../../src/game/net/types";
+import type { SnakeSkin, WireSnake, WireSnapshot } from "../../src/game/net/types";
+import { encodeBody } from "../../src/game/net/bodyCodec";
 import { createOrbView, diffOrbs, type OrbView } from "../../src/game/net/orbSync";
 import type { ServerMessage } from "../../shared/protocol";
 import { clampAngle, hexToHue } from "./validation";
@@ -32,7 +33,8 @@ export interface ConnectedClient {
 /** Extra distance beyond the visible radius for snake bodies (they enter from off-screen). */
 const SNAKE_VIEW_MARGIN = 500;
 const SIM_TICK_RATE = 60;
-const SNAPSHOT_HZ = 20;
+/** 30 Hz snapshots let clients interpolate only ~70 ms in the past. */
+const SNAPSHOT_HZ = 30;
 const MAX_INPUTS_PER_SEC = 120;
 const TICK_BUDGET_MS = 1000 / SIM_TICK_RATE;
 
@@ -222,7 +224,7 @@ export class Room {
 
       // A snake is sent when its head OR any part of its body is near the
       // player, so long bodies crossing the screen never pop in late.
-      const nearbySnakes: NetSnake[] = [];
+      const nearbySnakes: WireSnake[] = [];
       for (const s of this.state.snakes) {
         const isSelf = s.id === snakeId;
         if (!isSelf && !snakeNear(s.body, h.x, h.y, snakeRadiusSq)) continue;
@@ -234,7 +236,8 @@ export class Room {
           skinIndex: s.skinIndex,
           alive: s.alive,
           angle: s.angle,
-          body: s.body.map((p) => ({ x: p.x, y: p.y })),
+          b: encodeBody(s.body),
+          n: s.body.length,
           length: s.length,
           boosting: s.boosting,
           kills: s.kills,

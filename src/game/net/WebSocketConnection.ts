@@ -2,6 +2,7 @@ import type { ClientMessage, ServerMessage } from "../../../shared/protocol";
 import { addAppStateListener, addNetworkStatusListener } from "@/lib/platform";
 import { reconnectDelay, validateServerUrl } from "@/lib/serverConfig";
 import { applyOrbDelta, createOrbStore } from "./orbSync";
+import { decodeBody } from "./bodyCodec";
 import type {
   ConnectionStatus,
   GameConnection,
@@ -21,7 +22,7 @@ export function wireToSnapshot(
     tick: wire.tick,
     worldRadius: wire.worldRadius,
     youId: wire.youId,
-    snakes: wire.snakes,
+    snakes: wire.snakes.map(({ b, n, ...snake }) => ({ ...snake, body: decodeBody(b, n) })),
     orbs,
     events: wire.events,
     leaderboard: wire.leaderboard,

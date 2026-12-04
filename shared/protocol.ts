@@ -4,6 +4,7 @@ import type {
   NetSnapshot,
   NetSnake,
   SnakeSkin,
+  WireSnake,
   WireSnapshot,
 } from "../src/game/net/types";
 
@@ -24,4 +25,13 @@ export type ServerMessage =
   | { t: "pong"; ts: number }
   | { t: "error"; message: string };
 
-export type { GameEvent, LeaderboardEntry, NetSnapshot, NetSnake, Orb, SnakeSkin, WireSnapshot };
+export type {
+  GameEvent,
+  LeaderboardEntry,
+  NetSnapshot,
+  NetSnake,
+  Orb,
+  SnakeSkin,
+  WireSnake,
+  WireSnapshot,
+};

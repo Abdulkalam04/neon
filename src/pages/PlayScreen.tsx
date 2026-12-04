@@ -44,6 +44,13 @@ import {
   interpolatedView,
 } from "@/game/client/renderInterpolation";
 import { createInputThrottle, shouldSendInput } from "@/game/net/inputThrottle";
+import {
+  applyPrediction,
+  createPredictor,
+  reconcilePredictor,
+  stepPredictor,
+} from "@/game/net/prediction";
+import { createSnapshotClock, stampSnapshot } from "@/game/net/snapshotClock";
 import { releaseSprites } from "@/game/render/spriteSkins";
 import {
   playDeath,
@@ -97,7 +104,13 @@ import { reducePlayFlow, restorePlayFlow, type PlayMode } from "@/game/flow/play
 
 type Mode = PlayMode;
 
-const INTERP_DELAY_MS = 100;
+/**
+ * Other snakes are drawn this far in the past (about two 30 Hz snapshots) so
+ * there is almost always a pair to interpolate between. Was 100 ms at 20 Hz.
+ */
+const INTERP_DELAY_MS = 70;
+/** If snapshots are late, keep extrapolating for at most this long before holding. */
+const MAX_EXTRAPOLATE_MS = 100;
 
 interface PerformanceRuntime {
   performanceMode: boolean;
@@ -768,6 +781,8 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
     const mouseWorld = { x: 0, y: 0 };
     const inp = inputRef.current;
     const detachInput = attachDesktopInput(canvas, inp, () => false);
+    const predictor = createPredictor();
+    const clock = createSnapshotClock();
 
     let appActive = live.current.appActive;
     const buffer: TimedSnapshot[] = [];
@@ -794,10 +809,11 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
 
     conn.onState((snap) => {
       const now = performance.now();
-      buffer.push({ snap, at: now });
+      buffer.push({ snap, at: stampSnapshot(clock, snap.tick, now) });
       if (buffer.length > 30) buffer.splice(0, buffer.length - 30);
       const me = findSnakeById(snap.snakes, snap.youId);
       if (me?.alive) best = Math.max(best, me.length);
+      reconcilePredictor(predictor, snap, now, pingRef.current);
       for (const e of snap.events) {
         if (e.type === "eat" && e.snakeId === snap.youId) {
           floaters.push(acquireFloater(e.x, e.y, `+${Math.max(1, Math.round(e.value * 10))}`, now));
@@ -835,15 +851,16 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
         raf = 0;
         return;
       }
-      const { elapsedMs } = advanceFixedStepper(stepper, now);
+      const { steps, alpha, elapsedMs } = advanceFixedStepper(stepper, now);
       const elapsed = elapsedMs / 1000;
-      const state = interpolate(buffer, now - INTERP_DELAY_MS);
+      const state = interpolate(buffer, now - INTERP_DELAY_MS, MAX_EXTRAPOLATE_MS);
       if (live.current.vibrationEnabled && inp.boost && !previousBoost)
         void vibrate("boost").catch(console.error);
       previousBoost = inp.boost;
       if (state) {
         const serverPlayer = findSnakeById(state.snakes, state.playerId);
-        const steerFrom = serverPlayer;
+        const predicted = predictor.snake;
+        const steerFrom = predicted?.alive ? predicted : serverPlayer;
         if (steerFrom) {
           const hs = steerFrom.alive
             ? worldToScreen(cam, view, steerFrom.body[0]!, headScreen)
@@ -853,7 +870,8 @@ export function PlayScreen({ mode, room }: { mode: Mode; room?: string }) {
             conn.sendInput(inp.angle, inp.boost);
           }
         }
-        const renderState = state;
+        for (let step = 0; step < steps; step++) stepPredictor(predictor, inp.angle, inp.boost);
+        const renderState = applyPrediction(predictor, state, alpha);
         const player = findSnakeById(renderState.snakes, renderState.playerId);
         setBoostSound(!!player?.alive && player.boosting);
         trimFloaters(floaters, now);
